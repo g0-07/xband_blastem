@@ -18,6 +18,8 @@ void native_to_areg(m68k_options *opts, uint8_t native_reg, uint8_t reg);
 void native_to_dreg(m68k_options *opts, uint8_t native_reg, uint8_t reg);
 void ldi_areg(m68k_options *opts, int32_t value, uint8_t reg);
 void ldi_native(m68k_options *opts, int32_t value, uint8_t reg);
+void add_pc_high(m68k_options *opts, uint8_t reg); //PC bits 24-31 for a 24-bit code address
+void set_pc_high(m68k_options *opts, uint32_t target);
 void addi_native(m68k_options *opts, int32_t value, uint8_t reg);
 void subi_native(m68k_options *opts, int32_t value, uint8_t reg);
 void push_native(m68k_options *opts, uint8_t reg);
@@ -52,6 +54,8 @@ void swap_ssp_usp(m68k_options * opts);
 code_ptr get_native_address(m68k_options *opts, uint32_t address);
 uint8_t m68k_is_terminal(m68kinst * inst);
 code_ptr get_native_address_trans(m68k_context * context, uint32_t address);
+//same for a jump: also takes over bits 24-31 of the target into the PC
+code_ptr m68k_jump_target(m68k_context * context, uint32_t address);
 void * m68k_retranslate_inst(uint32_t address, m68k_context * context);
 m68k_context *m68k_bp_dispatcher(m68k_context *context, uint32_t address);
 

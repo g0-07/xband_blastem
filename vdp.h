@@ -252,6 +252,10 @@ typedef struct {
 
 vdp_context *init_vdp_context(uint8_t region_pal, uint8_t has_max_vsram);
 void vdp_free(vdp_context *context);
+// Interlace on real hardware: every other field is a line longer (262/263).
+// Only while this hook is set (XBAND against a real console, see xband.c); it
+// is called at the start of each extra line.
+extern void (*vdp_long_line_hook)(vdp_context *context);
 void vdp_run_context_full(vdp_context * context, uint32_t target_cycles);
 void vdp_run_context(vdp_context * context, uint32_t target_cycles);
 //runs from current cycle count to VBLANK for the current mode, returns ending cycle count

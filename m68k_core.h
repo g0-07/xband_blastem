@@ -94,6 +94,7 @@ struct m68k_context {
 	m68k_breakpoint *breakpoints;
 	uint32_t        num_breakpoints;
 	uint32_t        bp_storage;
+	uint32_t        pc_high; //bits 24-31 of the PC, see add_pc_high
 	uint8_t         int_pending;
 	uint8_t         trace_pending;
 	uint8_t         should_return;

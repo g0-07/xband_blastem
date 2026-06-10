@@ -1,3 +1,4 @@
+#include <sys/time.h>
 /*
  Copyright 2013 Michael Pavone
  This file is part of BlastEm.
@@ -18,6 +19,8 @@
 #include "png.h"
 #include "config.h"
 #include "controller_info.h"
+#include "xband_sync.h"
+#include "xband_uart.h"
 
 #ifndef DISABLE_OPENGL
 #ifdef USE_GLES
@@ -79,8 +82,29 @@ uint8_t render_should_release_on_exit(void)
 	return sync_src != SYNC_AUDIO_THREAD;
 }
 
+// Against a real console (XBAND line clock) the frame limiter sets the pace, not
+// the sound card: every gap in the sound would shift our frames against the
+// console's, and the game has to line them up again (seconds of standstill at
+// every loading screen). Sound then goes through a short queue; it may skip,
+// the game does not wait for it.
+#define AUDIO_REFILL 3   // buffers to collect after a gap, ~32 ms
+static uint8_t audio_refill;
+
+static uint8_t clock_paced(void)
+{
+	return sync_src == SYNC_AUDIO && xband_uart_line_active();
+}
+
 void render_buffer_consumed(audio_source *src)
 {
+	if (src->queue_len) {
+		int16_t *tmp = src->front;
+		src->front = src->queue[src->queue_read];
+		src->queue[src->queue_read] = tmp;
+		src->queue_read = (src->queue_read + 1) % AUDIO_QUEUE;
+		src->queue_len--;
+		src->front_populated = 1;
+	}
 	SDL_CondSignal(src->opaque);
 }
 
@@ -90,6 +114,20 @@ static void audio_callback(void * userdata, uint8_t *byte_stream, int len)
 		uint8_t all_ready;
 		do {
 			all_ready = all_sources_ready();
+			if (clock_paced()) {
+				if (!all_ready) {
+					static int gaps;
+					if (!audio_refill && ++gaps <= 50) {
+						fprintf(stderr, "[xband-audio] gap %d in the sound, the game runs on\n", gaps);
+					}
+					audio_refill = 1;
+				}
+				if (audio_refill) {
+					memset(byte_stream, 0, len);
+					SDL_UnlockMutex(audio_mutex);
+					return;
+				}
+			}
 			if (!quitting && !all_ready) {
 				SDL_CondWait(audio_ready, audio_mutex);
 			}
@@ -227,14 +265,36 @@ void render_do_audio_ready(audio_source *src)
 			system_request_exit(current_system, 0);
 		}
 	} else if (sync_src == SYNC_AUDIO) {
+		// XBAND_AUDIO_NOWAIT=1: the wall-clock frame limiter alone sets the
+		// pace — do not block the emulation on the audio driver (Windows 11:
+		// dummy driver with its own, slightly slow clock; via the lockstep it
+		// slowed both boxes to ~59.4 frames/s). An unread buffer is replaced.
+		static int nowait = -1;
+		if (nowait < 0) {
+			const char *e = getenv("XBAND_AUDIO_NOWAIT");
+			nowait = e && *e == '1';
+		}
 		SDL_LockMutex(audio_mutex);
-			while (src->front_populated) {
+			while (src->front_populated && !nowait && !clock_paced()) {
 				SDL_CondWait(src->opaque, audio_mutex);
 			}
-			int16_t *tmp = src->front;
-			src->front = src->back;
-			src->back = tmp;
-			src->front_populated = 1;
+			if (src->front_populated && !nowait) {
+				if (src->queue_len < AUDIO_QUEUE) {
+					int at = (src->queue_read + src->queue_len) % AUDIO_QUEUE;
+					int16_t *spare = src->queue[at];
+					src->queue[at] = src->back;
+					src->back = spare ? spare : malloc(src->buffer_pos * sizeof(int16_t));
+					src->queue_len++;
+				}   // else the card is behind: this one is dropped
+				if (src->queue_len >= AUDIO_REFILL - 1) {
+					audio_refill = 0;
+				}
+			} else {
+				int16_t *tmp = src->front;
+				src->front = src->back;
+				src->back = tmp;
+				src->front_populated = 1;
+			}
 			src->buffer_pos = 0;
 			SDL_CondSignal(audio_ready);
 		SDL_UnlockMutex(audio_mutex);
@@ -505,7 +565,12 @@ static void render_quit()
 	free_surfaces();
 #ifndef DISABLE_OPENGL
 	if (render_gl) {
-		gl_teardown();
+		/* atexit: the context may not be current here (seen when Windows ends
+		 * the process from another path) and then every gl call dereferences a
+		 * NULL dispatch table. The driver frees the objects with the process. */
+		if (!SDL_GL_MakeCurrent(main_window, main_context) && SDL_GL_GetCurrentContext() == main_context) {
+			gl_teardown();
+		}
 		SDL_GL_DeleteContext(main_context);
 	}
 #endif
@@ -932,6 +997,10 @@ static void drain_events()
 	{
 		handle_event(&event);
 	}
+	// XBAND pad-injection channel (XBAND_PAD_TCP): apply pending synthetic
+	// gamepad state here — same thread as key-binding dispatch.
+	extern void xband_padinject_tick(void);
+	xband_padinject_tick();
 }
 
 static char *vid_std_names[NUM_VID_STD] = {"ntsc", "pal"};
@@ -1482,6 +1551,41 @@ uint8_t events_processed;
 
 static uint32_t last_width, last_height;
 static uint8_t interlaced;
+
+//XBAND_VIDEO_RAW=path: every displayed frame as raw 32-bit pixels, always
+//VIDEO_DUMP_W wide (narrower modes centred), for demo clips. Format logged once.
+#define VIDEO_DUMP_W 320
+static FILE *video_dump_file;
+static uint8_t video_dump_checked;
+static uint32_t video_dump_h;
+static void video_dump(uint32_t *src, int width, uint32_t height)
+{
+	if (!video_dump_checked) {
+		video_dump_checked = 1;
+		const char *path = getenv("XBAND_VIDEO_RAW");
+		if (path && *path && (video_dump_file = fopen(path, "wb"))) {
+			video_dump_h = height;
+			struct timeval tv;
+			gettimeofday(&tv, NULL);
+			fprintf(stderr, "[video-raw] %s %dx%u start_ms=%lld\n", path, VIDEO_DUMP_W, height,
+				(long long)tv.tv_sec * 1000 + tv.tv_usec / 1000);
+		}
+	}
+	if (!video_dump_file) {
+		return;
+	}
+	static uint32_t line[VIDEO_DUMP_W];
+	int pad = width < VIDEO_DUMP_W ? (VIDEO_DUMP_W - width) / 2 : 0;
+	for (uint32_t y = 0; y < video_dump_h; y++)
+	{
+		memset(line, 0, sizeof(line));
+		if (y < height) {
+			memcpy(line + pad, src + y * LINEBUF_SIZE, (width < VIDEO_DUMP_W ? width : VIDEO_DUMP_W) * sizeof(uint32_t));
+		}
+		fwrite(line, sizeof(line), 1, video_dump_file);
+	}
+	fflush(video_dump_file);
+}
 static void process_framebuffer(uint32_t *buffer, uint8_t which, int width)
 {
 	static uint8_t last;
@@ -1690,6 +1794,75 @@ int frame_queue_len, frame_queue_read, frame_queue_write;
 
 void render_framebuffer_updated(uint8_t which, int width)
 {
+	// Frame limiter by the clock (XBAND_FRAME_LIMIT_HZ), for instances without sound:
+	// without it BlastEm runs as fast as it can.
+	{
+		static double next_frame_us = 0;
+		static double hz_cached = -1;
+		if (hz_cached < 0) {
+			const char *e = getenv("XBAND_FRAME_LIMIT_HZ");
+			hz_cached = (e && *e) ? atof(e) : 0;
+		}
+		static double hz_before;
+		double hz = hz_cached > 0 ? hz_cached : clock_paced() ? 59.922743 : 0;
+		if (hz != hz_before) {
+			hz_before = hz;
+			next_frame_us = 0;
+		}
+		if (hz > 0) {
+			Uint64 now_perf = SDL_GetPerformanceCounter();
+			Uint64 freq = SDL_GetPerformanceFrequency();
+			double now_us = (double)now_perf * 1000000.0 / (double)freq;
+			if (next_frame_us == 0) {
+				next_frame_us = now_us;
+			}
+			next_frame_us += 1000000.0 / hz;
+			// extra lines of interlaced fields (XBAND against a console)
+			static uint32_t long_lines;
+			uint32_t lines = xband_long_line_count();   // counts only with a console peer
+			next_frame_us += (lines - long_lines) * (3420.0 / 53.693175);
+			long_lines = lines;
+			if (next_frame_us > now_us + 100000.0) {
+				// clock jumped (e.g. paused), resync
+				next_frame_us = now_us;
+			} else if (next_frame_us > now_us) {
+				// Sleep coarsely, then wait out the last stretch exactly: a
+				// whole-millisecond SDL_Delay alone presents frames unevenly,
+				// which shows as judder in scrolling games (NBA Jam).
+				double sleep_us = next_frame_us - now_us;
+				if (xband_uart_line_active()) {
+					// the emulated serial line keeps running meanwhile
+					while (next_frame_us - (double)SDL_GetPerformanceCounter() * 1000000.0 / (double)freq > 2000.0) {
+						xband_uart_line_service();
+						SDL_Delay(1);
+					}
+				} else if (sleep_us > 2000.0) {
+					SDL_Delay((Uint32)(sleep_us / 1000.0) - 1);
+				}
+				do {
+					xband_uart_line_service();
+					now_us = (double)SDL_GetPerformanceCounter() * 1000000.0 / (double)freq;
+				} while (now_us < next_frame_us);
+			}
+		}
+	}
+	// XBAND frame lock with the other instance. Does nothing if it is not set up. Here
+	// because this function is called exactly once per frame.
+	xband_sync_tick();
+	// demo-clip dump: here, once per emulated frame (process_framebuffer may
+	// skip frames to match the monitor's refresh rate)
+	if (which <= FRAMEBUFFER_EVEN) {
+		uint32_t *done = (sync_src == SYNC_AUDIO_THREAD || sync_src == SYNC_EXTERNAL)
+			? locked_pixels : texture_buf;
+		if (done) {
+			uint32_t h = (video_standard == VID_NTSC ? 243 : 294) - (overscan_top[video_standard] + overscan_bot[video_standard]);
+			video_dump(done + overscan_left[video_standard] + LINEBUF_SIZE * overscan_top[video_standard],
+				width - overscan_left[video_standard] - overscan_right[video_standard], h);
+		}
+	}
+	// Serve the bridge's TCP connection even while the firmware does not poll the UART
+	// (see xband_uart_idle_pump).
+	xband_uart_idle_pump();
 	if (sync_src == SYNC_AUDIO_THREAD || sync_src == SYNC_EXTERNAL) {
 		SDL_LockMutex(frame_mutex);
 			while (frame_queue_len == 4) {

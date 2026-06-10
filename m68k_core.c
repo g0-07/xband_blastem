@@ -141,10 +141,13 @@ static void translate_m68k_lea_pea(m68k_options * opts, m68kinst * inst)
 		break;
 	case MODE_PC_DISPLACE:
 		cycles(&opts->gen, 8);
-		if (inst->op == M68K_PEA) {
-			ldi_native(opts, inst->src.params.regs.displacement + inst->address+2, dst_reg);
-		} else {
-			ldi_areg(opts, inst->src.params.regs.displacement + inst->address+2, inst->dst.params.regs.pri);
+		if (dst_reg < 0) {
+			dst_reg = opts->gen.scratch1;
+		}
+		ldi_native(opts, inst->src.params.regs.displacement + inst->address+2, dst_reg);
+		add_pc_high(opts, dst_reg);
+		if (dst_reg == opts->gen.scratch1 && inst->op != M68K_PEA) {
+			native_to_areg(opts, opts->gen.scratch1, inst->dst.params.regs.pri);
 		}
 		break;
 	case MODE_PC_INDEX_DISP8:
@@ -153,6 +156,7 @@ static void translate_m68k_lea_pea(m68k_options * opts, m68kinst * inst)
 			dst_reg = opts->gen.scratch1;
 		}
 		ldi_native(opts, inst->address+2, dst_reg);
+		add_pc_high(opts, dst_reg);
 		calc_index_disp8(opts, &inst->src, dst_reg);
 		if (dst_reg == opts->gen.scratch1 && inst->op != M68K_PEA) {
 			native_to_areg(opts, opts->gen.scratch1, inst->dst.params.regs.pri);
@@ -178,9 +182,10 @@ static void translate_m68k_lea_pea(m68k_options * opts, m68kinst * inst)
 	}
 }
 
-static void push_const(m68k_options *opts, int32_t value)
+static void push_return_address(m68k_options *opts, uint32_t address)
 {
-	ldi_native(opts, value, opts->gen.scratch1);
+	ldi_native(opts, address, opts->gen.scratch1);
+	add_pc_high(opts, opts->gen.scratch1);
 	subi_areg(opts, 4, 7);
 	areg_to_native(opts, 7, opts->gen.scratch2);
 	call(&opts->gen.code, opts->write_32_highfirst);
@@ -189,8 +194,19 @@ static void push_const(m68k_options *opts, int32_t value)
 void jump_m68k_abs(m68k_options * opts, uint32_t address)
 {
 	code_info *code = &opts->gen.code;
+	address &= opts->gen.address_mask;
 	code_ptr dest_addr = get_native_address(opts, address);
 	if (!dest_addr) {
+		if (address >= 0xE00000) {
+			// Destination in RAM that is not translated yet: find it at run time.
+			// Translating it now would use the present contents, but the XBAND boot
+			// code copies a routine to RAM and jumps to it within the same block.
+			ldi_native(opts, address, opts->gen.scratch1);
+			add_pc_high(opts, opts->gen.scratch1);
+			call(code, opts->native_addr);
+			jmp_r(code, opts->gen.scratch1);
+			return;
+		}
 		opts->gen.deferred = defer_address(opts->gen.deferred, address, code->cur + 1);
 		//dummy address to be replaced later, make sure it generates a 4-byte displacement
 		dest_addr = code->cur + 256;
@@ -207,7 +223,7 @@ static void translate_m68k_bsr(m68k_options * opts, m68kinst * inst)
 	uint32_t after = inst->address + (inst->variant == VAR_BYTE ? 2 : 4);
 	//TODO: Add cycles in the right place relative to pushing the return address on the stack
 	cycles(&opts->gen, 10);
-	push_const(opts, after);
+	push_return_address(opts, after);
 	jump_m68k_abs(opts, inst->address + 2 + disp);
 }
 
@@ -224,7 +240,7 @@ static void translate_m68k_jmp_jsr(m68k_options * opts, m68kinst * inst)
 	case MODE_AREG_INDIRECT:
 		cycles(&opts->gen, BUS*2);
 		if (is_jsr) {
-			push_const(opts, inst->address+2);
+			push_return_address(opts, inst->address+2);
 		}
 		areg_to_native(opts, inst->src.params.regs.pri, opts->gen.scratch1);
 		call(code, opts->native_addr);
@@ -233,7 +249,7 @@ static void translate_m68k_jmp_jsr(m68k_options * opts, m68kinst * inst)
 	case MODE_AREG_DISPLACE:
 		cycles(&opts->gen, BUS*2);
 		if (is_jsr) {
-			push_const(opts, inst->address+4);
+			push_return_address(opts, inst->address+4);
 		}
 		calc_areg_displace(opts, &inst->src, opts->gen.scratch1);
 		call(code, opts->native_addr);
@@ -242,7 +258,7 @@ static void translate_m68k_jmp_jsr(m68k_options * opts, m68kinst * inst)
 	case MODE_AREG_INDEX_DISP8:
 		cycles(&opts->gen, BUS*3);//TODO: CHeck that this is correct
 		if (is_jsr) {
-			push_const(opts, inst->address+4);
+			push_return_address(opts, inst->address+4);
 		}
 		calc_areg_index_disp8(opts, &inst->src, opts->gen.scratch1);
 		call(code, opts->native_addr);
@@ -252,16 +268,17 @@ static void translate_m68k_jmp_jsr(m68k_options * opts, m68kinst * inst)
 		//TODO: Add cycles in the right place relative to pushing the return address on the stack
 		cycles(&opts->gen, 10);
 		if (is_jsr) {
-			push_const(opts, inst->address+4);
+			push_return_address(opts, inst->address+4);
 		}
 		jump_m68k_abs(opts, inst->src.params.regs.displacement + inst->address + 2);
 		break;
 	case MODE_PC_INDEX_DISP8:
 		cycles(&opts->gen, BUS*3);//TODO: CHeck that this is correct
 		if (is_jsr) {
-			push_const(opts, inst->address+4);
+			push_return_address(opts, inst->address+4);
 		}
 		ldi_native(opts, inst->address+2, opts->gen.scratch1);
+		add_pc_high(opts, opts->gen.scratch1);
 		calc_index_disp8(opts, &inst->src, opts->gen.scratch1);
 		call(code, opts->native_addr);
 		jmp_r(code, opts->gen.scratch1);
@@ -271,8 +288,9 @@ static void translate_m68k_jmp_jsr(m68k_options * opts, m68kinst * inst)
 		//TODO: Add cycles in the right place relative to pushing the return address on the stack
 		cycles(&opts->gen, inst->src.addr_mode == MODE_ABSOLUTE ? 12 : 10);
 		if (is_jsr) {
-			push_const(opts, inst->address + (inst->src.addr_mode == MODE_ABSOLUTE ? 6 : 4));
+			push_return_address(opts, inst->address + (inst->src.addr_mode == MODE_ABSOLUTE ? 6 : 4));
 		}
+		set_pc_high(opts, inst->src.params.immed);
 		jump_m68k_abs(opts, inst->src.params.immed);
 		break;
 	default:
@@ -698,10 +716,80 @@ uint32_t get_instruction_start(m68k_options *opts, uint32_t address)
 	return address;
 }
 
+// JIT churn telemetry (read by the [xband-jit] heartbeat in xband_sync.c)
+uint64_t m68k_stat_translations;
+uint64_t m68k_stat_invalidations;
+
+// Diagnostics: the first translation inside a given range (XBAND_TRAP_ZONE=lo,hi)
+// dumps registers and stack, to catch a wild jump when it arrives.
+// Set by translate_m68k_stream to the start of the current stream, so the dump can
+// name the block that ran into the range.
+uint32_t xband_cur_stream_start;
+
+static void xband_trap_zone_check(m68k_context *context, uint32_t address)
+{
+	static uint32_t zone_lo = 1, zone_hi = 0; // disabled until parsed
+	static int parsed, fired;
+	if (!parsed) {
+		parsed = 1;
+		const char *e = getenv("XBAND_TRAP_ZONE");
+		if (e) {
+			unsigned lo, hi;
+			if (sscanf(e, "%x,%x", &lo, &hi) == 2) {
+				zone_lo = lo;
+				zone_hi = hi;
+			}
+		}
+	}
+	if (fired || address < zone_lo || address >= zone_hi) {
+		return;
+	}
+	fired = 1;
+	fprintf(stderr, "[xband-zone] FIRST translation at $%06X (stream started $%06X)\n",
+		address, xband_cur_stream_start);
+	fprintf(stderr, "  Dn:");
+	for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->dregs[i]);
+	fprintf(stderr, "\n  An:");
+	for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->aregs[i]);
+	fprintf(stderr, "\n  last_pf=$%06X\n", context->last_prefetch_address);
+	uint32_t a7 = context->aregs[7];
+	if (context->mem_pointers[0] || 1) {
+		// stack lives in work ram; resolve via the genesis context
+		extern void *xband_zone_work_ram(m68k_context *context);
+		uint8_t *wr = xband_zone_work_ram(context);
+		if (wr && (a7 & 0xFF0000) == 0xFF0000) {
+			// Start at A7-16: an RTE that just popped a frame leaves its
+			// SR/PC bytes intact below A7 — shows what was popped.
+			fprintf(stderr, "  stack @A7-16..A7+40:");
+			for (int i = -16; i < 40; i += 2) {
+				uint32_t off = (a7 + i) & 0xFFFF;
+				if (i % 16 == 0) fprintf(stderr, "\n   %+3d:", i);
+				fprintf(stderr, " %02X%02X", wr[off ^ 1], wr[(off + 1) ^ 1]);
+			}
+			fprintf(stderr, "\n");
+			// SSF2's task list: current task ($BD6C), stack pointer ($BD6E) and 8
+			// tasks of 16 bytes from $BD70 on; shows which one has the wrong PC.
+			#define ZW(a) ((uint16_t)((wr[((a) & 0xFFFF) ^ 1] << 8) | wr[(((a) + 1) & 0xFFFF) ^ 1]))
+			fprintf(stderr, "  $BD6C(cur TCB)=$%04X  $BD6E(sched SP)=$%04X\n",
+				ZW(0xBD6C), ZW(0xBD6E));
+			for (int t = 0; t < 8; t++) {
+				uint32_t b = 0xBD70 + t * 16;
+				fprintf(stderr, "  TCB%d @%04X: st=%04X sr=%04X pc=%04X%04X usp=%04X%04X | %04X %04X\n",
+					t, b, ZW(b), ZW(b + 2), ZW(b + 4), ZW(b + 6),
+					ZW(b + 8), ZW(b + 10), ZW(b + 12), ZW(b + 14));
+			}
+			#undef ZW
+		}
+	}
+	fflush(stderr);
+}
+
 static void map_native_address(m68k_context * context, uint32_t address, code_ptr native_addr, uint8_t size, uint8_t native_size)
 {
 	m68k_options * opts = context->options;
 	native_map_slot * native_code_map = opts->gen.native_code_map;
+	m68k_stat_translations++;
+	xband_trap_zone_check(context, address);
 	uint32_t meta_off;
 	memmap_chunk const *mem_chunk = find_map_chunk(address, &opts->gen, MMAP_CODE, &meta_off);
 	if (mem_chunk) {
@@ -717,8 +805,12 @@ static void map_native_address(m68k_context * context, uint32_t address, code_pt
 			}
 			opts->gen.ram_inst_sizes[slot][(final_off/2) & 511] = native_size;
 
-			//TODO: Deal with case in which end of instruction is in a different memory chunk
-			masked = (address + size - 1) & mem_chunk->mask;
+			// TODO: Deal with case in which end of instruction is in a different
+			// memory chunk
+			// Relative to the chunk like the start marks above: XBAND's code chunks do
+			// not start at a multiple of mask+1. Without -start this wrote far behind
+			// the end of ram_code_flags. (No other mapper has such chunks.)
+			masked = (address + size - 1 - mem_chunk->start) & mem_chunk->mask;
 			final_off = masked + meta_off;
 			ram_flags_off = final_off >> (opts->gen.ram_flags_shift + 3);
 			context->ram_code_flags[ram_flags_off] |= 1 << ((final_off >> opts->gen.ram_flags_shift) & 7);
@@ -761,6 +853,11 @@ static uint8_t get_native_inst_size(m68k_options * opts, uint32_t address)
 		meta_off += (address - chunk->start) & chunk->mask;
 	}
 	uint32_t slot = meta_off/1024;
+	if (!opts->gen.ram_inst_sizes[slot]) {
+		// No size recorded for this address, it was never translated as code (e.g. a
+		// stub). Report 0 instead of crashing.
+		return 0;
+	}
 	return opts->gen.ram_inst_sizes[slot][(meta_off/2)%512];
 }
 
@@ -963,10 +1060,37 @@ static void translate_m68k(m68k_context *context, m68kinst * inst)
 	if ((bp = find_breakpoint(context, inst->address))) {
 		m68k_breakpoint_patch(context, inst->address, bp, start);
 	}
-	
+
+	// XBAND_XLATE_TRACE=1: log every address of the fixed window's sync code once when
+	// it is translated, i.e. executed.
+	{
+		static int xt = -1;
+		if (xt < 0) { const char *e = getenv("XBAND_XLATE_TRACE"); xt = (e && *e && *e != '0') ? 1 : 0; }
+		if (xt) {
+			uint32_t a = inst->address;
+			// and some entry points of our Sensible Soccer patch and the game's own
+			// VBL handler. Keep the range small: searching seen[] for the serial code
+			// slowed the emulation enough to break the sync.
+			uint32_t off = a - 0x3C0000;
+			int hit = ((a & 0xFFF000) == 0x3C0000 &&
+			           ((off >= 0x0A00 && off < 0x1400) || off == 0x0888 || off == 0x06AC))
+			       || (a >= 0x0026B0 && a < 0x002710);
+			if (hit) {
+				static uint32_t seen[2048]; static int nseen;
+				int found = 0;
+				for (int i = 0; i < nseen; i++) if (seen[i] == a) { found = 1; break; }
+				if (!found && nseen < 2048) {
+					seen[nseen++] = a;
+					fprintf(stderr, "[xband-xlate] $%06X executed\n", a);
+					fflush(stderr);
+				}
+			}
+		}
+	}
+
 	//log_address(&opts->gen, inst->address, "M68K: %X @ %d\n");
 	if (
-		(inst->src.addr_mode > MODE_AREG && inst->src.addr_mode < MODE_IMMEDIATE) 
+		(inst->src.addr_mode > MODE_AREG && inst->src.addr_mode < MODE_IMMEDIATE)
 		|| (inst->dst.addr_mode > MODE_AREG && inst->dst.addr_mode < MODE_IMMEDIATE)
 		|| (inst->op == M68K_BCC && (inst->src.params.immed & 1))
 	) {
@@ -1006,14 +1130,38 @@ static void translate_m68k(m68k_context *context, m68kinst * inst)
 	}
 }
 
+/* Diagnosis of JIT growth, printed when the code arena is exhausted. */
+uint64_t jitstat_stream_calls, jitstat_stream_bytes, jitstat_retrans_alloc, jitstat_retrans_inplace, jitstat_oob_alloc;
+uint32_t jitstat_stream_addr[16]; uint32_t jitstat_stream_addr_n[16];
+void dump_jit_stats(void)
+{
+	fprintf(stderr, "[jit-stat] streams %llu (%llu KB), retranslations new %llu / in place %llu, out-of-bounds stubs new %llu\n",
+		(unsigned long long)jitstat_stream_calls, (unsigned long long)(jitstat_stream_bytes / 1024),
+		(unsigned long long)jitstat_retrans_alloc, (unsigned long long)jitstat_retrans_inplace,
+		(unsigned long long)jitstat_oob_alloc);
+	for (int i = 0; i < 16 && jitstat_stream_addr_n[i]; i++) {
+		fprintf(stderr, "[jit-stat]   stream start $%06X x%u\n", jitstat_stream_addr[i], jitstat_stream_addr_n[i]);
+	}
+	fflush(stderr);
+}
 void translate_m68k_stream(uint32_t address, m68k_context * context)
 {
 	m68kinst instbuf;
 	m68k_options * opts = context->options;
 	code_info *code = &opts->gen.code;
+	address &= opts->gen.address_mask;
 	if(get_native_address(opts, address)) {
 		return;
 	}
+	extern uint32_t xband_cur_stream_start;
+	xband_cur_stream_start = address; // for the XBAND_TRAP_ZONE diagnostic
+	jitstat_stream_calls++;
+	{
+		int i;
+		for (i = 0; i < 16 && jitstat_stream_addr_n[i] && jitstat_stream_addr[i] != address; i++) {}
+		if (i < 16) { jitstat_stream_addr[i] = address; jitstat_stream_addr_n[i]++; }
+	}
+	code_ptr stat_start = code->cur;
 	uint16_t *encoded, *next;
 	do {
 		if (opts->address_log) {
@@ -1053,11 +1201,13 @@ void translate_m68k_stream(uint32_t address, m68k_context * context)
 		} while(!m68k_is_terminal(&instbuf) && !(address & 1));
 		process_deferred(&opts->gen.deferred, context, (native_addr_func)get_native_from_context);
 		if (opts->gen.deferred) {
-			address = opts->gen.deferred->address;
+			address = opts->gen.deferred->address & opts->gen.address_mask;
 		}
 	} while(opts->gen.deferred);
+	if (code->cur > stat_start) jitstat_stream_bytes += code->cur - stat_start;
 }
 
+#define OOB_STUB_ROOM 192   // translate_out_of_bounds needs ~100 bytes; checked below
 void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 {
 	m68k_options * opts = context->options;
@@ -1067,11 +1217,51 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 	uint32_t orig = address;
 	code_info orig_code = {orig_start, orig_start + orig_size + 5, 0};
 	uint16_t *after, *inst = get_native_pointer(address, (void **)context->mem_pointers, &opts->gen);
+	if (!inst) {
+		// No direct pointer and no metadata: the entry was a stub for an invalid
+		// address (XBAND's zero page) that an invalidation has patched. Emit the stub
+		// again, in the same place if there is room: the XBAND OS flips the map every
+		// frame while it waits for an opponent, and a new stub each time filled the
+		// 512 MB arena in minutes.
+		if (orig_start && orig_size >= OOB_STUB_ROOM) {
+			code_info tmp = *code;
+			code->cur = orig_start;
+			code->last = orig_start + orig_size + 5;
+			translate_out_of_bounds(opts, address);
+			if (code->cur > orig_start + orig_size) {
+				fatal_error("out-of-bounds stub at %X needs %d bytes, room %d\n",
+					address, (int)(code->cur - orig_start), orig_size);
+			}
+			*code = tmp;
+			return orig_start;
+		}
+		jitstat_oob_alloc++;
+		check_alloc_code(code, OOB_STUB_ROOM);
+		code_ptr stub_start = code->cur;
+		translate_out_of_bounds(opts, address);
+		if (code->cur > stub_start + OOB_STUB_ROOM) {
+			fatal_error("out-of-bounds stub at %X needs %d bytes, room %d\n",
+				address, (int)(code->cur - stub_start), OOB_STUB_ROOM);
+		}
+		// reserve the room, so the next flip finds it big enough
+		code->cur = stub_start + OOB_STUB_ROOM;
+		map_native_address(context, address, stub_start, 2, OOB_STUB_ROOM);
+		if (orig_start) {
+			jmp(&orig_code, stub_start);
+		}
+		return stub_start;
+	}
 	m68kinst instbuf;
 	after = m68k_decode(inst, &instbuf, orig);
-	if (orig_size != MAX_NATIVE_SIZE) {
+	// A division translates to more than MAX_NATIVE_SIZE bytes. Translated again in
+	// place it overflowed, and check_alloc_code started a new 1 MB chunk that was
+	// abandoned right after. With XBAND's menu that leaked about 3 MB/s until the
+	// arena was full. Divisions always get new room.
+	uint8_t too_big = instbuf.op == M68K_DIVS || instbuf.op == M68K_DIVU;
+	if (orig_size != MAX_NATIVE_SIZE || too_big) {
 		deferred_addr * orig_deferred = opts->gen.deferred;
 
+		jitstat_retrans_alloc++;
 		//make sure we have enough code space for the max size instruction
 		check_alloc_code(code, MAX_NATIVE_SIZE);
 		code_ptr native_start = code->cur;
@@ -1122,6 +1312,7 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 		m68k_handle_deferred(context);
 		return native_start;
 	} else {
+		jitstat_retrans_inplace++;
 		code_info tmp = *code;
 		*code = orig_code;
 		translate_m68k(context, &instbuf);
@@ -1135,6 +1326,8 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 	}
 }
 
+void xband_dump_jump_ring(void) {}
+
 code_ptr get_native_address_trans(m68k_context * context, uint32_t address)
 {
 	code_ptr ret = get_native_address(context->options, address);
@@ -1143,6 +1336,12 @@ code_ptr get_native_address_trans(m68k_context * context, uint32_t address)
 		ret = get_native_address(context->options, address);
 	}
 	return ret;
+}
+
+code_ptr m68k_jump_target(m68k_context * context, uint32_t address)
+{
+	context->pc_high = address & ~context->options->gen.address_mask;
+	return get_native_address_trans(context, address);
 }
 
 void remove_breakpoint(m68k_context * context, uint32_t address)
@@ -1170,7 +1369,7 @@ void remove_breakpoint(m68k_context * context, uint32_t address)
 
 void start_68k_context(m68k_context * context, uint32_t address)
 {
-	code_ptr addr = get_native_address_trans(context, address);
+	code_ptr addr = m68k_jump_target(context, address);
 	m68k_options * options = context->options;
 	options->start_context(addr, context);
 }
@@ -1193,8 +1392,19 @@ void m68k_reset(m68k_context * context)
 		context->aregs[8] = context->aregs[7];
 	}
 	context->status = 0x27;
-	context->aregs[7] = reset_vec[0] << 16 | reset_vec[1];
-	uint32_t address = reset_vec[2] << 16 | reset_vec[3];
+	uint32_t address;
+	if (reset_vec) {
+		context->aregs[7] = reset_vec[0] << 16 | reset_vec[1];
+		address = reset_vec[2] << 16 | reset_vec[3];
+	} else {
+		// The vectors have no direct pointer (XBAND's zero page): use the normal read.
+		context->aregs[7] = read_word(0, (void **)context->mem_pointers, &context->options->gen, context) << 16
+		                  | read_word(2, (void **)context->mem_pointers, &context->options->gen, context);
+		address = read_word(4, (void **)context->mem_pointers, &context->options->gen, context) << 16
+		        | read_word(6, (void **)context->mem_pointers, &context->options->gen, context);
+		fprintf(stderr, "[m68k-reset] function-path vectors: SP=$%08X PC=$%06X\n",
+			context->aregs[7], address);
+	}
 	//interrupt mask may have changed so force a sync
 	sync_components(context, address);
 	start_68k_context(context, address);
@@ -1241,7 +1451,7 @@ void m68k_serialize(m68k_context *context, uint32_t pc, serialize_buffer *buf)
 	{
 		save_int32(buf, context->aregs[i]);
 	}
-	save_int32(buf, pc);
+	save_int32(buf, pc | context->pc_high);
 	uint16_t sr = context->status << 3;
 	for (int flag = 4; flag >= 0; flag--) {
 		sr <<= 1;
@@ -1267,7 +1477,9 @@ void m68k_deserialize(deserialize_buffer *buf, void *vcontext)
 		context->aregs[i] = load_int32(buf);
 	}
 	//hack until both PC and IR registers are represented properly
-	context->last_prefetch_address = load_int32(buf);
+	uint32_t pc = load_int32(buf);
+	context->last_prefetch_address = pc & context->options->gen.address_mask;
+	context->pc_high = pc & ~context->options->gen.address_mask;
 	uint16_t sr = load_int16(buf);
 	context->status = sr >> 8;
 	for (int flag = 0; flag < 5; flag++)

@@ -1792,6 +1792,14 @@ static void render_map_mode4(uint32_t line, int32_t col, vdp_context * context)
 
 static uint32_t const h40_hsync_cycles[] = {19, 20, 20, 20, 18, 20, 20, 20, 18, 20, 20, 20, 18, 20, 20, 20, 19};
 
+void (*vdp_long_line_hook)(vdp_context *context);
+
+static uint8_t long_fields(vdp_context *context)
+{
+	return vdp_long_line_hook && (context->regs[REG_MODE_2] & BIT_MODE_5)
+		&& (context->regs[REG_MODE_4] & BIT_INTERLACE);
+}
+
 static void vdp_advance_line(vdp_context *context)
 {
 #ifdef TIMING_DEBUG
@@ -1826,6 +1834,7 @@ static void vdp_advance_line(vdp_context *context)
 		jump_start = 0xDB;
 		jump_end = 0x1D5;
 	}
+	uint8_t long_field = long_fields(context) && !(context->flags2 & FLAG2_EVEN_FIELD);
 
 	if (context->enabled_debuggers & (1 << VDP_DEBUG_CRAM | 1 << VDP_DEBUG_COMPOSITE)) {
 		uint32_t line = context->vcounter;
@@ -1874,6 +1883,10 @@ static void vdp_advance_line(vdp_context *context)
 	context->vcounter++;
 	if (context->vcounter == jump_start) {
 		context->vcounter = jump_end;
+		if (long_field) {
+			context->vcounter--;
+			vdp_long_line_hook(context);
+		}
 	} else {
 		context->vcounter &= 0x1FF;
 	}
@@ -3744,7 +3757,31 @@ int vdp_control_port_write(vdp_context * context, uint16_t value)
 				//DMA copy or 68K -> VDP, transfer starts immediately
 				//printf("DMA start (length: %X) at cycle %d, frame: %d, vcounter: %d, hslot: %d\n", (context->regs[REG_DMALEN_H] << 8) | context->regs[REG_DMALEN_L], context->cycles, context->frame, context->vcounter, context->hslot);
 				if (!(context->regs[REG_DMASRC_H] & 0x80)) {
-					//printf("DMA Address: %X, New CD: %X, Source: %X, Length: %X\n", context->address, context->cd, (context->regs[REG_DMASRC_H] << 17) | (context->regs[REG_DMASRC_M] << 9) | (context->regs[REG_DMASRC_L] << 1), context->regs[REG_DMALEN_H] << 8 | context->regs[REG_DMALEN_L]);
+					// printf("DMA Address: %X, New CD: %X, Source: %X, Length: %X\n", context->address, context->cd, (context->regs[REG_DMASRC_H] << 17) | (context->regs[REG_DMASRC_M] << 9) | (context->regs[REG_DMASRC_L] << 1), context->regs[REG_DMALEN_H] << 8 | context->regs[REG_DMALEN_L]);
+					// XBAND_DMA_TRACE=2: log DMA jobs to the effect tiles and the
+					// palette with their source, to find the origin of damaged
+					// graphics.
+					{
+						static int dma_job_trace = -1;
+						if (dma_job_trace < 0) {
+							const char *e = getenv("XBAND_DMA_TRACE");
+							dma_job_trace = (e && e[0] == '2') ? 1 : 0;
+						}
+						if (dma_job_trace) {
+							uint32_t src = ((context->regs[REG_DMASRC_H] << 17) |
+							                (context->regs[REG_DMASRC_M] << 9) |
+							                (context->regs[REG_DMASRC_L] << 1)) & 0xFFFFFF;
+							uint32_t len = ((context->regs[REG_DMALEN_H] << 8) |
+							                context->regs[REG_DMALEN_L]) * 2;
+							uint8_t cd = context->cd & 0xF;
+							uint32_t dst = context->address;
+							if ((cd == 1 && dst >= 0x6000 && dst < 0xD600) || cd == 3) {
+								fprintf(stderr, "[xband-dmajob] %s dst=$%04X src=$%06X len=%u\n",
+									cd == 3 ? "CRAM" : "VRAM", dst, src, len);
+								fflush(stderr);
+							}
+						}
+					}
 					//68K -> VDP DMA takes a few slots to actually start reading even though it acquires the bus immediately
 					//logic analyzer captures made it seem like the proper value is 4 slots, but that seems to cause trouble with the Nemesis' FIFO Wait State test
 					//only captures are from a direct color DMA demo which will generally start DMA at a very specific point in display so other values are plausible
@@ -4000,7 +4037,18 @@ uint16_t vdp_data_port_read(vdp_context * context)
 		context->flags &= ~FLAG_READ_FETCHED;
 		context->flags2 &= ~FLAG2_READ_PENDING;
 	}
+	// A patch's VBL handler switches the display mode through the control port and can
+	// hit the game between the two halves of a command. Real hardware does not stop at
+	// the data-port read that follows, it returns garbage. Keep the stop for other
+	// games; with the XBAND mapper warn once and return the prefetch.
+	extern uint8_t xband_no_vdp_freeze;
 	if (context->cd & 1) {
+		if (xband_no_vdp_freeze) {
+			static uint8_t warned1;
+			if (!warned1) { warned1 = 1;
+				warning("XBAND: read from VDP data port while writes configured (cd=%X) — returning prefetch, not freezing\n", context->cd); }
+			return context->prefetch;
+		}
 		warning("Read from VDP data port while writes are configured, CPU is now frozen. VDP Address: %X, CD: %X\n", context->address, context->cd);
 		context->system->enter_debugger = 1;
 		return context->prefetch;
@@ -4013,6 +4061,12 @@ uint16_t vdp_data_port_read(vdp_context * context)
 	case VRAM_READ8:
 		break;
 	default:
+		if (xband_no_vdp_freeze) {
+			static uint8_t warned2;
+			if (!warned2) { warned2 = 1;
+				warning("XBAND: read from VDP data port with invalid source (cd=%X) — returning prefetch, not freezing\n", context->cd); }
+			return context->prefetch;
+		}
 		warning("Read from VDP data port with invalid source, CPU is now frozen. VDP Address: %X, CD: %X\n", context->address, context->cd);
 		context->system->enter_debugger = 1;
 		return context->prefetch;
@@ -4133,6 +4187,19 @@ static void get_jump_params(vdp_context *context, uint32_t *jump_start, uint32_t
 	} else {
 		*jump_start = 0xDB;
 		*jump_dst = 0x1D5;
+	}
+	if (long_fields(context) && context->vcounter <= *jump_start) {
+		// The field flag toggles in slot 1 of the first inactive line, before
+		// the jump: predict with the value it will have there.
+		uint8_t even = (context->flags2 & FLAG2_EVEN_FIELD) != 0;
+		uint8_t line_change = context->regs[REG_MODE_4] & BIT_H40 ? LINE_CHANGE_H40 : LINE_CHANGE_H32;
+		if (context->vcounter < context->inactive_start || (context->vcounter == context->inactive_start
+				&& (context->hslot < 1 || context->hslot >= line_change))) {
+			even = !even;
+		}
+		if (!even) {
+			(*jump_dst)--;
+		}
 	}
 }
 

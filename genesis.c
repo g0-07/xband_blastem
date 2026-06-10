@@ -20,6 +20,7 @@
 #include "jcart.h"
 #include "config.h"
 #include "event_log.h"
+#include "xband.h"
 #define MCLKS_NTSC 53693175
 #define MCLKS_PAL  53203395
 
@@ -244,6 +245,13 @@ static void deserialize(system_header *sys, uint8_t *data, size_t size)
 	gen->m68k->resume_pc = get_native_address_trans(gen->m68k, gen->m68k->last_prefetch_address);
 }
 
+// XBAND: on real hardware the 68K is stalled during a VDP-DMA from the cartridge, no
+// interrupt handler can run, so FRED serves it in the state of the program that
+// started it (the game). BlastEm replays the reads later inside vdp_run, mixed with
+// handlers, and SSF2's graphics came from FRED's SRAM. This flag tells the XBAND read
+// functions that a read belongs to a DMA.
+uint8_t xband_dma_read_active;
+
 uint16_t read_dma_value(uint32_t address)
 {
 	genesis_context *genesis = (genesis_context *)current_system;
@@ -252,13 +260,69 @@ uint16_t read_dma_value(uint32_t address)
 		return 0;
 	}
 	
-	//addresses here are word addresses (i.e. bit 0 corresponds to A1), so no need to do multiply by 2
-	return read_word(address * 2, (void **)genesis->m68k->mem_pointers, &genesis->m68k->options->gen, genesis->m68k);
+	xband_dma_read_active = 1;
+	// addresses here are word addresses (i.e. bit 0 corresponds to A1), so no need to
+	// do multiply by 2
+	// XBAND diagnostics: range of the DMA source addresses, and reads that land in
+	// FRED's registers or window ($3BC000-$400000). SSF2 maps graphics there.
+	if (getenv("XBAND_DMA_TRACE")) {
+		// Reads per 512 KB window of the cartridge, FRED's range and everything else,
+		// printed every 16 K reads.
+		uint32_t ba = (address * 2) & 0xFFFFFF;
+		static uint32_t wins[8], overlay_hits, other, calls;
+		calls++;
+		if (ba < 0x400000) {
+			wins[ba >> 19]++;
+			if (ba >= 0x3BC000) overlay_hits++;
+		} else {
+			other++;
+		}
+		if ((calls & 0x3FFF) == 0) {
+			fprintf(stderr, "[xband-dma] w0=%u w1=%u w2=%u w3=%u w4=%u w5=%u w6=%u w7=%u overlay=%u other=%u\n",
+				wins[0], wins[1], wins[2], wins[3], wins[4], wins[5], wins[6], wins[7],
+				overlay_hits, other);
+			fflush(stderr);
+		}
+	}
+	uint16_t v = read_word(address * 2, (void **)genesis->m68k->mem_pointers, &genesis->m68k->options->gen, genesis->m68k);
+	// XBAND_DMA_TRACE=2: dump the first words each time the source moves to a new
+	// region, to compare with the original cartridge.
+	{
+		static int src_trace = -1;
+		if (src_trace < 0) {
+			const char *e = getenv("XBAND_DMA_TRACE");
+			src_trace = (e && e[0] == '2') ? 1 : 0;
+		}
+		if (src_trace) {
+			static uint32_t last_addr, burst;
+			uint32_t ba = (address * 2) & 0xFFFFFF;
+			if (ba >= 0x380000 && ba < 0x3BC000) {
+				if (ba != last_addr + 2) {
+					burst = 0;
+					fprintf(stderr, "[xband-dmasrc] new burst @$%06X:", ba);
+				}
+				if (burst < 8) {
+					fprintf(stderr, " %04X", v);
+					if (burst == 7) fprintf(stderr, "\n");
+					fflush(stderr);
+				}
+				burst++;
+				last_addr = ba;
+			}
+		}
+	}
+	xband_dma_read_active = 0;
+	return v;
 }
 
 static uint16_t get_open_bus_value(system_header *system)
 {
 	genesis_context *genesis = (genesis_context *)system;
+	uint16_t value;
+	if (genesis->mapper_type == MAPPER_XBAND
+		&& xband_open_bus(genesis, genesis->m68k->last_prefetch_address, &value)) {
+		return value;
+	}
 	return read_dma_value(genesis->m68k->last_prefetch_address/2);
 }
 
@@ -271,7 +335,12 @@ static void adjust_int_cycle(m68k_context * context, vdp_context * v_context)
 	}
 	context->int_cycle = CYCLE_NEVER;
 	uint8_t mask = context->status & 0x7;
-	if (mask < 6) {
+	// See xband_vbl_unmask: Sensible Soccer, which has no XBAND support of its own,
+	// stays at interrupt mask 6 after the sync, and the patch's VBL handler would
+	// never run. Set by xband.c only while such a game runs, and only on request.
+	extern uint8_t xband_vbl_unmask;
+	uint8_t vbl_mask_lvl = xband_vbl_unmask ? 7 : 6;
+	if (mask < vbl_mask_lvl) {
 		uint32_t next_vint = vdp_next_vint(v_context);
 		if (next_vint != CYCLE_NEVER) {
 			context->int_cycle = next_vint;
@@ -313,6 +382,26 @@ static void adjust_int_cycle(m68k_context * context, vdp_context * v_context)
 	}*/
 	
 	if (context->status & M68K_STATUS_TRACE || context->trace_pending) {
+		static uint8_t trace_logged;
+		if (!trace_logged && (context->status & M68K_STATUS_TRACE) && gen->work_ram) {
+			/* games never trace: dump the stack below A7, which still holds the
+			 * popped exception frame and the handler's saved registers */
+			trace_logged = 1;
+			uint32_t a7 = context->aregs[7];
+			fprintf(stderr, "[xband-trace-bit] T set: SR=$%02X.. pc~$%06X A7=$%08X\n  A7-64..A7+16:",
+				context->status, context->last_prefetch_address, a7);
+			for (int i = -64; i < 16; i += 2) {
+				uint32_t a = (a7 + i) & 0xFFFF;
+				if ((a7 & 0xFF0000) == 0xFF0000) {
+					fprintf(stderr, "%s%04X", ((i + 64) % 16) ? " " : "\n   ", gen->work_ram[a >> 1]);
+				}
+			}
+			fprintf(stderr, "\n  D: %08X %08X %08X %08X %08X %08X %08X %08X\n  A: %08X %08X %08X %08X %08X %08X %08X\n",
+				context->dregs[0], context->dregs[1], context->dregs[2], context->dregs[3],
+				context->dregs[4], context->dregs[5], context->dregs[6], context->dregs[7],
+				context->aregs[0], context->aregs[1], context->aregs[2], context->aregs[3],
+				context->aregs[4], context->aregs[5], context->aregs[6]);
+		}
 		context->target_cycle = context->current_cycle;
 		return;
 	}
@@ -461,6 +550,7 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 				jcart_adjust_cycles(gen, deduction);
 			}
 			context->current_cycle -= deduction;
+			xband_cycles_deducted(deduction);
 			z80_adjust_cycles(z_context, deduction);
 			ym_adjust_cycles(gen->ym, deduction);
 			if (gen->ym->vgm) {
@@ -482,6 +572,25 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 	//printf("Set sync cycle to: %d @ %d, vcounter: %d, hslot: %d\n", context->sync_cycle, context->current_cycle, v_context->vcounter, v_context->hslot);
 	if (context->int_ack) {
 		//printf("acknowledging %d @ %d:%d, vcounter: %d, hslot: %d\n", context->int_ack, context->current_cycle, v_context->cycles, v_context->vcounter, v_context->hslot);
+		{
+			/* An interrupt taken although the interrupted code's mask blocked
+			 * its level is impossible on a 68000. MK1 crashed from exactly that
+			 * (the VBL re-entered while its handler ran; xband_vbl_unmask).
+			 * The frame the CPU just pushed is at A7: SR, then PC. */
+			static int masked_logs;
+			extern uint8_t xband_vbl_unmask;
+			uint32_t a7 = context->aregs[7] & 0xFFFFFF;
+			if ((a7 & 0xFF0000) == 0xFF0000 && gen->work_ram && masked_logs < 20 && !xband_vbl_unmask) {
+				uint16_t *w = gen->work_ram;
+				uint16_t frame_sr = w[(a7 & 0xFFFF) >> 1];
+				if ((frame_sr & 0x0700) >> 8 >= context->int_ack && context->int_ack < 7) {
+					masked_logs++;
+					fprintf(stderr, "[xband-int-masked] level %d taken at mask %d: A7=$%06X frame SR=$%04X PC=$%04X%04X line=%d\n",
+						context->int_ack, (frame_sr >> 8) & 7, a7, frame_sr,
+						w[((a7 + 2) & 0xFFFF) >> 1], w[((a7 + 4) & 0xFFFF) >> 1], v_context->vcounter);
+				}
+			}
+		}
 		vdp_int_ack(v_context);
 		context->int_ack = 0;
 	}
@@ -550,9 +659,37 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 	return context;
 }
 
-static m68k_context * vdp_port_write(uint32_t vdp_port, m68k_context * context, uint16_t value)
+m68k_context * vdp_port_write(uint32_t vdp_port, m68k_context * context, uint16_t value)
 {
 	if (vdp_port & 0x2700E0) {
+		// XBAND: dump the 68000's context to see which code wrote here
+		fprintf(stderr, "[68k-fault] vdp suspect-write @ $%06X\n",
+		        0xC00000 | vdp_port);
+		fprintf(stderr, "[68k-fault]  last_prefetch_addr=$%06X\n",
+		        context->last_prefetch_address);
+		// 32 bytes around the last fetch, the code in question
+		genesis_context *_g = context->system;
+		uint32_t pc = context->last_prefetch_address;
+		fprintf(stderr, "[68k-fault]  code @ pc-16..pc+16:");
+		for (int off = -16; off < 16; off += 2) {
+			uint32_t a = (pc + off) & 0xFFFFFF;
+			uint16_t w = 0;
+			if (a >= 0xE00000) {
+				w = ((uint16_t *)_g->work_ram)[(a & 0xFFFF) >> 1];
+			} else if (a < 0x10000) {
+				w = ((uint16_t *)_g->save_storage)[a >> 1];
+			}
+			fprintf(stderr, " %04X", w);
+		}
+		fprintf(stderr, "\n");
+		fprintf(stderr, "[68k-fault]  Dn:");
+		for (int i = 0; i < 8; i++) fprintf(stderr, " D%d=%08X", i, context->dregs[i]);
+		fprintf(stderr, "\n[68k-fault]  An:");
+		for (int i = 0; i < 8; i++) fprintf(stderr, " A%d=%08X", i, context->aregs[i]);
+		fprintf(stderr, "\n");
+		// and the FRED state (xband.c)
+		extern void xband_dump_state(uint32_t fault_addr);
+		xband_dump_state(0xC00000 | vdp_port);
 		fatal_error("machine freeze due to write to address %X\n", 0xC00000 | vdp_port);
 	}
 	genesis_context * gen = context->system;
@@ -659,7 +796,7 @@ static m68k_context * vdp_port_write(uint32_t vdp_port, m68k_context * context, 
 	return context;
 }
 
-static m68k_context * vdp_port_write_b(uint32_t vdp_port, m68k_context * context, uint8_t value)
+m68k_context * vdp_port_write_b(uint32_t vdp_port, m68k_context * context, uint8_t value)
 {
 	return vdp_port_write(vdp_port, context, vdp_port < 0x10 ? value | value << 8 : ((vdp_port & 1) ? value : 0));
 }
@@ -692,7 +829,7 @@ static void * z80_vdp_port_write(uint32_t vdp_port, void * vcontext, uint8_t val
 	return context;
 }
 
-static uint16_t vdp_port_read(uint32_t vdp_port, m68k_context * context)
+uint16_t vdp_port_read(uint32_t vdp_port, m68k_context * context)
 {
 	if (vdp_port & 0x2700E0) {
 		fatal_error("machine freeze due to read from address %X\n", 0xC00000 | vdp_port);
@@ -747,7 +884,7 @@ static uint16_t vdp_port_read(uint32_t vdp_port, m68k_context * context)
 	return value;
 }
 
-static uint8_t vdp_port_read_b(uint32_t vdp_port, m68k_context * context)
+uint8_t vdp_port_read_b(uint32_t vdp_port, m68k_context * context)
 {
 	uint16_t value = vdp_port_read(vdp_port, context);
 	if (vdp_port & 1) {
@@ -761,6 +898,19 @@ static uint8_t z80_vdp_port_read(uint32_t vdp_port, void * vcontext)
 {
 	z80_context * context = vcontext;
 	if (vdp_port & 0xE0) {
+		genesis_context *g = context->system;
+		fprintf(stderr, "[xband-z80] freeze read $%X  Z80-PC=$%04X bank_reg=$%X (68k win $%X) mp1=%p mp2=%p cart=%p lock_on=%p\n",
+			0x7F00 | vdp_port, context->pc, g->z80_bank_reg, g->z80_bank_reg << 15,
+			(void*)context->mem_pointers[1], (void*)context->mem_pointers[2],
+			(void*)g->cart, (void*)g->lock_on);
+		// Dump the Z80's program around the PC and from $0, to compare with the game
+		// without XBAND (XBAND_DUMP_ZRAM).
+		fprintf(stderr, "[xband-z80] zram $00..$40:");
+		for (int i = 0; i < 0x40; i++) fprintf(stderr, "%s%02X", (i&15)?" ":"\n  ", g->zram[i]);
+		fprintf(stderr, "\n[xband-z80] zram $A0..$C0:");
+		for (int i = 0xA0; i < 0xC0; i++) fprintf(stderr, " %02X", g->zram[i]);
+		fprintf(stderr, "\n");
+		fflush(stderr);
 		fatal_error("machine freeze due to read from Z80 address %X\n", 0x7F00 | vdp_port);
 	}
 	genesis_context * gen = context->system;
@@ -808,6 +958,16 @@ static m68k_context * io_write(uint32_t location, m68k_context * context, uint8_
 	if (location < 0x10000) {
 		//Access to Z80 memory incurs a one 68K cycle wait state
 		context->current_cycle += MCLKS_PER_68K;
+		{	//XBAND_Z80_TRACE: 68K writes to Z80 RAM, and the ones lost without bus grant
+			static int trace = -1, n;
+			if (trace < 0) { trace = getenv("XBAND_Z80_TRACE") != NULL; }
+			if (trace && (location & 0x7FFF) < 0x4000 && n < 30000) {
+				n++;
+				fprintf(stderr, "[z80-w] f=%u %04X=%02X pc=$%06X%s\n", gen->vdp->frame, location & 0x1FFF, value,
+					context->last_prefetch_address & 0xFFFFFF,
+					(!z80_enabled || z80_get_busack(gen->z80, context->current_cycle)) ? "" : " LOST(no busack)");
+			}
+		}
 		if (!z80_enabled || z80_get_busack(gen->z80, context->current_cycle)) {
 			location &= 0x7FFF;
 			if (location < 0x4000) {
@@ -884,6 +1044,22 @@ static m68k_context * io_write(uint32_t location, m68k_context * context, uint8_
 			}
 		} else {
 			uint32_t masked = location & 0xFFF00;
+			{	//XBAND_Z80_TRACE=1: Z80 control by the 68K, once a second (diag)
+				static int trace = -1;
+				static uint32_t last_frame, toggles;
+				if (trace < 0) { trace = getenv("XBAND_Z80_TRACE") != NULL; }
+				if (trace && (masked == 0x11100 || masked == 0x11200)) {
+					toggles++;
+					uint32_t tpc = context->last_prefetch_address & 0xFFFFFF;
+					if (masked == 0x11200 || gen->vdp->frame - last_frame >= 60 || gen->vdp->frame < last_frame) {
+						fprintf(stderr, "[z80-ctl] f=%u %s=%d pc=$%06X zpc=$%04X writes=%u busreq=%d reset=%d\n",
+							gen->vdp->frame, masked == 0x11100 ? "busreq" : "reset_n", value & 1, tpc,
+							gen->z80->pc, toggles, gen->z80->busreq, gen->z80->reset);
+						last_frame = gen->vdp->frame;
+						toggles = 0;
+					}
+				}
+			}
 			if (masked == 0x11100) {
 				if (value & 1) {
 					dputs("bus requesting Z80");
@@ -1129,6 +1305,13 @@ static uint8_t z80_read_bank(uint32_t location, void * vcontext)
 		//Apparently version reg can be read through Z80 banked area
 		//TODO: Check rest of IO region addresses
 		return gen->version_reg;
+	} else if (address < 0xA00000) {
+		// Banks from $80 on have no direct pointer, but areas under a mapper's control
+		// (XBAND: $200000 and up) are readable through the 68000's memory map. The
+		// XBAND's sound driver uses the firmware ROM that way.
+		uint16_t val = read_word(address & ~1, (void **)gen->m68k->mem_pointers,
+		                         &gen->m68k->options->gen, gen->m68k);
+		return (address & 1) ? (val & 0xFF) : (val >> 8);
 	} else {
 		fprintf(stderr, "Unhandled read by Z80 from address %X through banked memory area (%X)\n", address, gen->z80_bank_reg << 15);
 	}
@@ -1383,9 +1566,17 @@ static void handle_reset_requests(genesis_context *gen)
 	}
 }
 
+// XBAND's recovery from deliberate jumps to invalid addresses, in xband.c. Does
+// nothing for other games.
+extern int  xband_arm_recover(void);
+extern void xband_disarm_recover(void);
+
 static void start_genesis(system_header *system, char *statefile)
 {
 	genesis_context *gen = (genesis_context *)system;
+	// translate_out_of_bounds emits a call of the recovery and jumps to the address it
+	// returns, so nothing needs to be prepared here.
+	xband_arm_recover();
 	if (statefile) {
 		//first try loading as a native format savestate
 		deserialize_buffer state;
@@ -1416,6 +1607,7 @@ static void start_genesis(system_header *system, char *statefile)
 		}
 		m68k_reset(gen->m68k);
 	}
+	xband_disarm_recover();
 	handle_reset_requests(gen);
 	return;
 }
@@ -1834,9 +2026,16 @@ genesis_context *alloc_init_genesis(rom_info *rom, void *main_rom, void *lock_on
 	gen->cart = main_rom;
 	gen->lock_on = lock_on;
 	gen->work_ram = calloc(2, RAM_WORDS);
-	if (!strcmp("random", tern_find_path_default(config, "system\0ram_init\0", (tern_val){.ptrval = "zero"}, TVAL_PTR).ptrval))
+	// XBAND: work RAM is never all zeros when a real console is switched on. SSF2's
+	// VBL handler relies on that: with zeros it runs before the game has set up its
+	// variables and jumps into data. The launcher sets XBAND_RAM_INIT_RANDOM.
+	if (getenv("XBAND_RAM_INIT_RANDOM") ||
+	    !strcmp("random", tern_find_path_default(config, "system\0ram_init\0", (tern_val){.ptrval = "zero"}, TVAL_PTR).ptrval))
 	{
-		srand(time(NULL));
+		// XBAND_RAM_INIT_SEED: the same "power-on garbage" on several boxes
+		// (diagnosis: does a game read RAM it never initialised?)
+		const char *ram_seed = getenv("XBAND_RAM_INIT_SEED");
+		srand(ram_seed ? (unsigned)strtoul(ram_seed, NULL, 0) : (unsigned)time(NULL));
 		for (int i = 0; i < RAM_WORDS; i++)
 		{
 			gen->work_ram[i] = rand();

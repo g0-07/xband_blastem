@@ -254,6 +254,22 @@ void ldi_native(m68k_options *opts, int32_t value, uint8_t reg)
 	mov_ir(&opts->gen.code, value, reg, SZ_D);
 }
 
+//The PC of the 68000 has 32 bits; the top 8 do not reach the bus, but they show
+//in everything made from the PC: return addresses, exception frames, lea d(PC).
+//Code is translated once per bus address, so these bits cannot be part of the
+//translated code: jumps to a 32-bit target store them in the context and they
+//are added where the PC becomes visible. (The XBAND OS keeps a manager number
+//there, and its patches compare return addresses including that number.)
+void add_pc_high(m68k_options *opts, uint8_t reg)
+{
+	or_rdispr(&opts->gen.code, opts->gen.context_reg, offsetof(m68k_context, pc_high), reg, SZ_D);
+}
+
+void set_pc_high(m68k_options *opts, uint32_t target)
+{
+	mov_irdisp(&opts->gen.code, target & ~opts->gen.address_mask, opts->gen.context_reg, offsetof(m68k_context, pc_high), SZ_D);
+}
+
 void addi_native(m68k_options *opts, int32_t value, uint8_t reg)
 {
 	add_ir(&opts->gen.code, value, reg, SZ_D);
@@ -2398,6 +2414,7 @@ void translate_m68k_odd(m68k_options *opts, m68kinst *inst)
 	subi_areg(opts, 4, 7);
 	areg_to_native(opts, 7, opts->gen.scratch2);
 	mov_rdispr(code, opts->gen.context_reg, offsetof(m68k_context, last_prefetch_address), opts->gen.scratch1, SZ_D);
+	add_pc_high(opts, opts->gen.scratch1);
 	call(code, opts->write_32_lowfirst);
 	//save status register
 	subi_areg(opts, 2, 7);
@@ -2420,6 +2437,7 @@ void translate_m68k_odd(m68k_options *opts, m68kinst *inst)
 	//save access address
 	subi_areg(opts, 4, 7);
 	mov_ir(code, inst->address, opts->gen.scratch1, SZ_D);
+	add_pc_high(opts, opts->gen.scratch1);
 	areg_to_native(opts, 7, opts->gen.scratch2);
 	call(code, opts->write_32_lowfirst);
 	//save FC, I/N and R/W word'
@@ -2460,8 +2478,15 @@ void translate_m68k_move_from_sr(m68k_options *opts, m68kinst *inst, host_ea *sr
 	m68k_save_result(inst, opts);
 }
 
+// in xband.c, does nothing without the XBAND mapper
+extern void xband_dump_state(uint32_t fault_addr);
+// Returns a native address to go on at, or 0. Takes the context of the 68000 that
+// failed: current_system can be the menu.
+extern void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx);
+
 void m68k_out_of_bounds_execution(uint32_t address)
 {
+	xband_dump_state(address);
 	fatal_error("M68K attempted to execute code at unmapped or I/O address %X\n", address);
 }
 
@@ -2469,6 +2494,20 @@ void translate_out_of_bounds(m68k_options *opts, uint32_t address)
 {
 	code_info *code = &opts->gen.code;
 	check_cycles_int(&opts->gen, address);
+	mov_ir(code, address, opts->gen.scratch1, SZ_D);
+	// Try the recovery first. It has set the 68000 state if it returns an address.
+	call(code, opts->gen.save_context);
+	push_r(code, opts->gen.context_reg);
+	call_args_abi(code, (code_ptr)xband_try_recover_native, 2, opts->gen.scratch1, opts->gen.context_reg);
+	pop_r(code, opts->gen.context_reg);
+	mov_rr(code, RAX, opts->gen.scratch1, SZ_PTR);  // result -> scratch1; if not zero, reload the context and jump there
+	test_rr(code, opts->gen.scratch1, opts->gen.scratch1, SZ_PTR);
+	code_ptr no_recover = code->cur + 1;
+	jcc(code, CC_Z, code->cur + 2);
+	call(code, opts->gen.load_context);
+	jmp_r(code, opts->gen.scratch1);
+	*no_recover = code->cur - (no_recover + 1);
+	// no recovery: fatal error
 	mov_ir(code, address, opts->gen.scratch1, SZ_D);
 	call_args(code, (code_ptr)m68k_out_of_bounds_execution, 1, opts->gen.scratch1);
 }
@@ -2491,11 +2530,17 @@ void nop_fill_or_jmp_next(code_info *code, code_ptr old_end, code_ptr next_inst)
 
 #define M68K_MAX_INST_SIZE (2*(1+2+2))
 
+// JIT churn telemetry (read by the [xband-jit] heartbeat in xband_sync.c)
+uint64_t m68k_stat_code_writes;
+uint64_t m68k_stat_code_write_hits;
+
 m68k_context * m68k_handle_code_write(uint32_t address, m68k_context * context)
 {
+	m68k_stat_code_writes++;
 	m68k_options * options = context->options;
 	uint32_t inst_start = get_instruction_start(options, address);
 	while (inst_start && (address - inst_start) < M68K_MAX_INST_SIZE) {
+		m68k_stat_code_write_hits++;
 		code_ptr dst = get_native_address(context->options, inst_start);
 		patch_for_retranslate(&options->gen, dst, options->retrans_stub);
 		inst_start = get_instruction_start(options, inst_start - 2);
@@ -2503,8 +2548,42 @@ m68k_context * m68k_handle_code_write(uint32_t address, m68k_context * context)
 	return context;
 }
 
+// Diagnostics: count invalidations by caller, to name the source when the arena is
+// full.
+#define INV_CALLERS 24
+static void *inv_caller_addr[INV_CALLERS];
+static uint64_t inv_caller_cnt[INV_CALLERS];
+static uint64_t inv_caller_range[INV_CALLERS]; // sum of (end-start)
+void m68k_dump_inval_callers(void)
+{
+	fprintf(stderr, "[jit-inval] top invalidation callers (addr: count, total-range-bytes):\n");
+	for (int i = 0; i < INV_CALLERS; i++) {
+		if (inv_caller_addr[i]) {
+			fprintf(stderr, "  ret=%p  calls=%llu  range=%lluKB\n",
+				inv_caller_addr[i],
+				(unsigned long long)inv_caller_cnt[i],
+				(unsigned long long)(inv_caller_range[i] / 1024));
+		}
+	}
+	fflush(stderr);
+}
+
 void m68k_invalidate_code_range(m68k_context *context, uint32_t start, uint32_t end)
 {
+	extern uint64_t m68k_stat_invalidations;
+	m68k_stat_invalidations++;
+	{
+		void *ret = __builtin_return_address(0);
+		int i;
+		for (i = 0; i < INV_CALLERS; i++) {
+			if (inv_caller_addr[i] == ret) break;
+			if (!inv_caller_addr[i]) { inv_caller_addr[i] = ret; break; }
+		}
+		if (i < INV_CALLERS) {
+			inv_caller_cnt[i]++;
+			inv_caller_range[i] += (end > start) ? (end - start) : 0;
+		}
+	}
 	m68k_options *opts = context->options;
 	native_map_slot *native_code_map = opts->gen.native_code_map;
 	memmap_chunk const *mem_chunk = find_map_chunk(start, &opts->gen, 0, NULL);
@@ -2575,7 +2654,11 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	opts->gen.clock_divider = clock_divider;
 	opts->gen.mem_ptr_off = offsetof(m68k_context, mem_pointers);
 	opts->gen.ram_flags_off = offsetof(m68k_context, ram_code_flags);
-	opts->gen.ram_flags_shift = 11;
+	// Code flags per 16 bytes (upstream: 2 KB). In XBAND variables and code lie close
+	// together; with large pages every write to a variable translated the code next to
+	// it again and filled the arena within minutes. The bitmap takes about 30 KB. All
+	// users derive their sizes from this.
+	opts->gen.ram_flags_shift = 4;
 	for (int i = 0; i < 8; i++)
 	{
 		opts->dregs[i] = opts->aregs[i] = -1;
@@ -2684,7 +2767,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	opts->native_addr = code->cur;
 	call(code, opts->gen.save_context);
 	push_r(code, opts->gen.context_reg);
-	call_args(code, (code_ptr)get_native_address_trans, 2, opts->gen.context_reg, opts->gen.scratch1);
+	call_args(code, (code_ptr)m68k_jump_target, 2, opts->gen.context_reg, opts->gen.scratch1);
 	mov_rr(code, RAX, opts->gen.scratch1, SZ_PTR); //move result to scratch reg
 	pop_r(code, opts->gen.context_reg);
 	call(code, opts->gen.load_context);
@@ -2698,7 +2781,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	call_args_abi(code, (code_ptr)sync_components, 2, opts->gen.context_reg, opts->gen.scratch1);
 	pop_r(code, RSI); //restore saved address from opts->gen.scratch1
 	push_r(code, RAX); //save context pointer for later
-	call_args(code, (code_ptr)get_native_address_trans, 2, RAX, RSI);
+	call_args(code, (code_ptr)m68k_jump_target, 2, RAX, RSI);
 	mov_rr(code, RAX, opts->gen.scratch1, SZ_PTR); //move result to scratch reg
 	pop_r(code, opts->gen.context_reg);
 	call(code, opts->gen.load_context);
@@ -2844,6 +2927,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	subi_areg(opts, 4, 7);
 	areg_to_native(opts, 7, opts->gen.scratch2);
 	mov_rdispr(code, opts->gen.context_reg, offsetof(m68k_context, last_prefetch_address), opts->gen.scratch1, SZ_D);
+	add_pc_high(opts, opts->gen.scratch1);
 	call(code, opts->write_32_lowfirst);
 	//save status register
 	subi_areg(opts, 2, 7);
@@ -2906,6 +2990,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	subi_areg(opts, 4, 7);
 	areg_to_native(opts, 7, opts->gen.scratch2);
 	mov_rdispr(code, opts->gen.context_reg, offsetof(m68k_context, last_prefetch_address), opts->gen.scratch1, SZ_D);
+	add_pc_high(opts, opts->gen.scratch1);
 	call(code, opts->write_32_lowfirst);
 	//save status register
 	subi_areg(opts, 2, 7);
@@ -3003,6 +3088,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	//clear out trace pending flag
 	mov_irdisp(code, 0, opts->gen.context_reg, offsetof(m68k_context, trace_pending), SZ_B);
 	//save PC as stored in scratch1 for later
+	add_pc_high(opts, opts->gen.scratch1);
 	push_r(code, opts->gen.scratch1);
 	//swap USP and SSP if not already in supervisor mode
 	check_user_mode_swap_ssp_usp(opts);
@@ -3054,6 +3140,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	
 	*already_int_num = code->cur - (already_int_num + 1);
 	//save PC as stored in scratch1 for later
+	add_pc_high(opts, opts->gen.scratch1);
 	push_r(code, opts->gen.scratch1);
 	//set target cycle to sync cycle
 	mov_rdispr(code, opts->gen.context_reg, offsetof(m68k_context, sync_cycle), opts->gen.limit, SZ_D);
@@ -3153,6 +3240,7 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	retn(code);
 
 	opts->trap = code->cur;
+	add_pc_high(opts, opts->gen.scratch1);
 	push_r(code, opts->gen.scratch2);
 	//swap USP and SSP if not already in supervisor mode
 	check_user_mode_swap_ssp_usp(opts);

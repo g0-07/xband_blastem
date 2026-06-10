@@ -31,6 +31,7 @@
 #include "menu.h"
 #include "zip.h"
 #include "event_log.h"
+#include "xband_launch.h"
 #ifndef DISABLE_NUKLEAR
 #include "nuklear_ui/blastem_nuklear.h"
 #endif
@@ -258,13 +259,20 @@ void update_title(char *rom_name)
 		free(title);
 		title = NULL;
 	}
-	title = alloc_concat(rom_name, " - BlastEm");
+	// the XBAND cartridge without a game
+	title = strcmp(rom_name, "XBAND") ? alloc_concat(rom_name, " - BlastEm for XBAND") : strdup("BlastEm for XBAND");
 	render_update_caption(title);
 }
 
 static char *get_save_dir(system_media *media)
 {
 	char *savedir_template = tern_find_path(config, "ui\0save_path\0", TVAL_PTR).ptrval;
+	// The XBAND launcher starts a new process and passes the save directory in the
+	// environment, so every player on this PC has a box of their own.
+	char *env_savedir = getenv("XBAND_SAVE_DIR");
+	if (env_savedir && *env_savedir) {
+		savedir_template = env_savedir;
+	}
 	if (!savedir_template) {
 		savedir_template = "$USERDATA/blastem/$ROMNAME";
 	}
@@ -382,6 +390,20 @@ void reload_media(void)
 	system_request_exit(current_system, 1);
 }
 
+// Set the lock-on cartridge without reloading, for use before init_system_with_media.
+// The XBAND needs the game when it starts.
+void set_lockon_media(char *lock_on_path)
+{
+	cart.chain = &lock_on;
+	free(lock_on.dir);
+	free(lock_on.name);
+	free(lock_on.extension);
+	lock_on.dir = path_dirname(lock_on_path);
+	lock_on.name = basename_no_extension(lock_on_path);
+	lock_on.extension = path_extension(lock_on_path);
+	lock_on.size = load_rom(lock_on_path, &lock_on.buffer, NULL);
+}
+
 void lockon_media(char *lock_on_path)
 {
 	reload_media();
@@ -460,9 +482,83 @@ char *parse_addr_port(char *arg)
 	return NULL;
 }
 
+#ifdef _WIN32
+extern void install_crash_handler(void);
+#endif
+
 int main(int argc, char ** argv)
 {
 	set_exe_str(argv[0]);
+#ifdef _WIN32
+	install_crash_handler();
+#endif
+	// XBAND package: roms/games.txt next to the program. Decides about log files and
+	// the sound of a second instance.
+	int xband_release = 0;
+	{
+		char *dir = get_exe_dir();
+		char probe[1024];
+		snprintf(probe, sizeof(probe), "%s/roms/games.txt", dir ? dir : ".");
+		FILE *pf = fopen(probe, "r");
+		if (pf) { fclose(pf); xband_release = 1; }
+	}
+	// SDL's sound driver crashes on Windows 11 when two BlastEm windows use it. Run
+	// only the second instance without sound, paced by the clock. The environment
+	// variables override this. Only started games take part, not the launcher, or its
+	// own child would count as the second one.
+	int xband_second = (xband_release && argc > 1) ? xband_second_instance() : 0;
+	int xband_diag = getenv("XBAND_DEBUG") != NULL;
+	// Second instance or XBAND_DEBUG: no sound, paced by the clock, and with
+	// XBAND_DEBUG all traces.
+	if (xband_second || xband_diag) {
+		if (!getenv("SDL_AUDIODRIVER"))      putenv("SDL_AUDIODRIVER=dummy");
+		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=59.922743");   /* NTSC Genesis */
+		/* the silent dummy driver must not pace the emulation (its clock ran
+		 * ~1 % slow and, via the lockstep, held both boxes at ~59.4 frames/s:
+		 * judder on a 60 Hz screen) — the frame limiter alone does */
+		if (!getenv("XBAND_AUDIO_NOWAIT"))   putenv("XBAND_AUDIO_NOWAIT=1");
+	}
+	if (xband_diag) {
+		if (!getenv("XBAND_UART_TRACE"))  putenv("XBAND_UART_TRACE=1");
+		if (!getenv("XBAND_PATCH_TRACE")) putenv("XBAND_PATCH_TRACE=1");
+		if (!getenv("XBAND_FRED_TRACE"))  putenv("XBAND_FRED_TRACE=1");
+	}
+	// A program without console has no stderr: write it to a log file next to it, in
+	// the package or when debugging. The launcher itself must not use the names of the
+	// game's logs, it would empty the log of a running game.
+	if ((xband_release && argc > 1) || xband_diag) {
+		char *dir = get_exe_dir();
+		char logpath[1024], prevpath[1024];
+		snprintf(logpath, sizeof(logpath), "%s/blastem%s.log", dir ? dir : ".",
+			argc > 1 ? (xband_second ? "2" : "") : "-picker");
+		// keep the log of the previous run
+		snprintf(prevpath, sizeof(prevpath), "%s.prev", logpath);
+		remove(prevpath);
+		rename(logpath, prevpath);
+		freopen(logpath, "w", stderr);
+	}
+	// Start xband-bridge, hidden, if XBAND_SPAWN_DAEMON is set. Needs
+	// XBAND_SERVER=host:port; UART port from XBAND_TCP_PORT (default 5800). The
+	// program lies next to ours.
+	if (getenv("XBAND_SPAWN_DAEMON") && getenv("XBAND_SERVER")) {
+		char *dir = get_exe_dir();
+		const char *port_s = getenv("XBAND_TCP_PORT");
+		int uart_port = port_s ? atoi(port_s) : 5800;
+		char exe[1024], cfg[1024];
+		snprintf(exe, sizeof(exe), "%s/xband-bridge%s", dir ? dir : ".",
+#ifdef _WIN32
+			".exe"
+#else
+			""
+#endif
+		);
+		// a configuration of its own for every port
+		snprintf(cfg, sizeof(cfg), "%s/xband-daemon-%d.yaml", dir ? dir : ".", uart_port);
+		if (!xband_write_daemon_config(cfg, getenv("XBAND_SERVER"), uart_port)) {
+			xband_launch_daemon(exe, cfg);
+			atexit(xband_launch_shutdown);
+		}
+	}
 	config = load_config();
 	int width = -1;
 	int height = -1;
@@ -653,7 +749,7 @@ int main(int argc, char ** argv)
 		if (reader_addr) {
 			render_set_external_sync(1);
 		}
-		render_init(width, height, "BlastEm", fullscreen);
+		render_init(width, height, "BlastEm for XBAND", fullscreen);
 		render_set_drag_drop_handler(on_drag_drop);
 	}
 	set_bindings();

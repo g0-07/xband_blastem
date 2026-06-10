@@ -8,6 +8,7 @@ typedef enum {
 	RENDER_AUDIO_UNKNOWN
 } render_audio_format;
 
+#define AUDIO_QUEUE 6
 typedef struct {
 	void     *opaque;
 	int16_t  *front;
@@ -25,6 +26,9 @@ typedef struct {
 	int16_t  last_right;
 	uint8_t  num_channels;
 	uint8_t  front_populated;
+	//finished buffers behind front, see render_do_audio_ready in render_sdl.c
+	int16_t  *queue[AUDIO_QUEUE];
+	uint8_t  queue_read, queue_len;
 } audio_source;
 
 //public interface

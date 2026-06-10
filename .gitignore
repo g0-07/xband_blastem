@@ -1,0 +1,15 @@
+*.o
+*.exe
+*.log
+*.log.prev
+/blastem
+libblastem.so
+/release/
+xband-daemon*.yaml
+# ROMs, dumps and saves never belong here
+*.bin
+!android/assets/menu.bin
+*.rom
+*.smsg
+*.sram
+xband.db*
