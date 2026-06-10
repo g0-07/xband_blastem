@@ -1,0 +1,6 @@
+*.o
+*.exe
+blastem
+libblastem.so
+zlib/*.o
+nuklear_ui/*.o

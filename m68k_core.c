@@ -191,6 +191,17 @@ void jump_m68k_abs(m68k_options * opts, uint32_t address)
 	code_info *code = &opts->gen.code;
 	code_ptr dest_addr = get_native_address(opts, address);
 	if (!dest_addr) {
+		if (address >= 0xE00000) {
+			// Untranslated RAM destination: resolve at RUNTIME. Translating
+			// it now (via the deferred mechanism) would bake in the CURRENT
+			// RAM contents — the XBAND boot copies a stub to $FFE000 and
+			// jumps to it within the same basic block, so the deferred
+			// translation would see pre-copy zero bytes and run garbage.
+			ldi_native(opts, address, opts->gen.scratch1);
+			call(code, opts->native_addr);
+			jmp_r(code, opts->gen.scratch1);
+			return;
+		}
 		opts->gen.deferred = defer_address(opts->gen.deferred, address, code->cur + 1);
 		//dummy address to be replaced later, make sure it generates a 4-byte displacement
 		dest_addr = code->cur + 256;
@@ -761,6 +772,12 @@ static uint8_t get_native_inst_size(m68k_options * opts, uint32_t address)
 		meta_off += (address - chunk->start) & chunk->mask;
 	}
 	uint32_t slot = meta_off/1024;
+	if (!opts->gen.ram_inst_sizes[slot]) {
+		// No instruction-size metadata recorded for this slot — the
+		// address was never mapped through the MMAP_CODE bookkeeping
+		// (e.g. an out-of-bounds stub). Report 0 instead of crashing.
+		return 0;
+	}
 	return opts->gen.ram_inst_sizes[slot][(meta_off/2)%512];
 }
 
@@ -1067,6 +1084,21 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 	uint32_t orig = address;
 	code_info orig_code = {orig_start, orig_start + orig_size + 5, 0};
 	uint16_t *after, *inst = get_native_pointer(address, (void **)context->mem_pointers, &opts->gen);
+	if (!inst) {
+		// Address lives in a pure-function chunk (no direct pointer, no
+		// MMAP_CODE metadata) — the original entry was an out-of-bounds
+		// stub (e.g. XBAND zero-page dispatcher) that got patched by an
+		// invalidation sweep. Regenerate the stub in fresh code space.
+		check_alloc_code(code, 32);
+		code_ptr stub_start = code->cur;
+		translate_out_of_bounds(opts, address);
+		code_ptr stub_end = code->cur;
+		map_native_address(context, address, stub_start, 2, stub_end - stub_start);
+		if (orig_start) {
+			jmp(&orig_code, stub_start);
+		}
+		return stub_start;
+	}
 	m68kinst instbuf;
 	after = m68k_decode(inst, &instbuf, orig);
 	if (orig_size != MAX_NATIVE_SIZE) {
@@ -1193,8 +1225,20 @@ void m68k_reset(m68k_context * context)
 		context->aregs[8] = context->aregs[7];
 	}
 	context->status = 0x27;
-	context->aregs[7] = reset_vec[0] << 16 | reset_vec[1];
-	uint32_t address = reset_vec[2] << 16 | reset_vec[3];
+	uint32_t address;
+	if (reset_vec) {
+		context->aregs[7] = reset_vec[0] << 16 | reset_vec[1];
+		address = reset_vec[2] << 16 | reset_vec[3];
+	} else {
+		// Vector area is function-mapped (e.g. XBAND zero-page chunk) —
+		// no direct pointer available, go through the normal read path.
+		context->aregs[7] = read_word(0, (void **)context->mem_pointers, &context->options->gen, context) << 16
+		                  | read_word(2, (void **)context->mem_pointers, &context->options->gen, context);
+		address = read_word(4, (void **)context->mem_pointers, &context->options->gen, context) << 16
+		        | read_word(6, (void **)context->mem_pointers, &context->options->gen, context);
+		fprintf(stderr, "[m68k-reset] function-path vectors: SP=$%08X PC=$%06X\n",
+			context->aregs[7], address);
+	}
 	//interrupt mask may have changed so force a sync
 	sync_components(context, address);
 	start_68k_context(context, address);

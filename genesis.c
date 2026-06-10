@@ -550,9 +550,41 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 	return context;
 }
 
-static m68k_context * vdp_port_write(uint32_t vdp_port, m68k_context * context, uint16_t value)
+m68k_context * vdp_port_write(uint32_t vdp_port, m68k_context * context, uint16_t value)
 {
 	if (vdp_port & 0x2700E0) {
+		// XBAND: dump 68k context so we can identify which patch/game
+		// code triggered the wild write — needed for diagnosing root
+		// cause of the post-mapgame VDP corruption.
+		fprintf(stderr, "[68k-fault] vdp suspect-write @ $%06X\n",
+		        0xC00000 | vdp_port);
+		fprintf(stderr, "[68k-fault]  last_prefetch_addr=$%06X\n",
+		        context->last_prefetch_address);
+		// Dump 32 bytes around last_prefetch_addr — that's the code area
+		// that's making the wild write. Tell us WHERE in memory the patch
+		// (or something) put this code.
+		genesis_context *_g = context->system;
+		uint32_t pc = context->last_prefetch_address;
+		fprintf(stderr, "[68k-fault]  code @ pc-16..pc+16:");
+		for (int off = -16; off < 16; off += 2) {
+			uint32_t a = (pc + off) & 0xFFFFFF;
+			uint16_t w = 0;
+			if (a >= 0xE00000) {
+				w = ((uint16_t *)_g->work_ram)[(a & 0xFFFF) >> 1];
+			} else if (a < 0x10000) {
+				w = ((uint16_t *)_g->save_storage)[a >> 1];
+			}
+			fprintf(stderr, " %04X", w);
+		}
+		fprintf(stderr, "\n");
+		fprintf(stderr, "[68k-fault]  Dn:");
+		for (int i = 0; i < 8; i++) fprintf(stderr, " D%d=%08X", i, context->dregs[i]);
+		fprintf(stderr, "\n[68k-fault]  An:");
+		for (int i = 0; i < 8; i++) fprintf(stderr, " A%d=%08X", i, context->aregs[i]);
+		fprintf(stderr, "\n");
+		// Also dump our FRED state (xband.c) for full picture.
+		extern void xband_dump_state(uint32_t fault_addr);
+		xband_dump_state(0xC00000 | vdp_port);
 		fatal_error("machine freeze due to write to address %X\n", 0xC00000 | vdp_port);
 	}
 	genesis_context * gen = context->system;
@@ -659,7 +691,7 @@ static m68k_context * vdp_port_write(uint32_t vdp_port, m68k_context * context, 
 	return context;
 }
 
-static m68k_context * vdp_port_write_b(uint32_t vdp_port, m68k_context * context, uint8_t value)
+m68k_context * vdp_port_write_b(uint32_t vdp_port, m68k_context * context, uint8_t value)
 {
 	return vdp_port_write(vdp_port, context, vdp_port < 0x10 ? value | value << 8 : ((vdp_port & 1) ? value : 0));
 }
@@ -692,7 +724,7 @@ static void * z80_vdp_port_write(uint32_t vdp_port, void * vcontext, uint8_t val
 	return context;
 }
 
-static uint16_t vdp_port_read(uint32_t vdp_port, m68k_context * context)
+uint16_t vdp_port_read(uint32_t vdp_port, m68k_context * context)
 {
 	if (vdp_port & 0x2700E0) {
 		fatal_error("machine freeze due to read from address %X\n", 0xC00000 | vdp_port);
@@ -747,7 +779,7 @@ static uint16_t vdp_port_read(uint32_t vdp_port, m68k_context * context)
 	return value;
 }
 
-static uint8_t vdp_port_read_b(uint32_t vdp_port, m68k_context * context)
+uint8_t vdp_port_read_b(uint32_t vdp_port, m68k_context * context)
 {
 	uint16_t value = vdp_port_read(vdp_port, context);
 	if (vdp_port & 1) {
@@ -1129,6 +1161,14 @@ static uint8_t z80_read_bank(uint32_t location, void * vcontext)
 		//Apparently version reg can be read through Z80 banked area
 		//TODO: Check rest of IO region addresses
 		return gen->version_reg;
+	} else if (address < 0xA00000) {
+		// Banks >= $80 have no direct pointer (mem_pointers[1] is NULL),
+		// but mapper-controlled areas (e.g. XBAND FRED at $200000+) are
+		// still readable through the 68k memory map — the XBAND sound
+		// driver banks the Z80 into the firmware ROM.
+		uint16_t val = read_word(address & ~1, (void **)gen->m68k->mem_pointers,
+		                         &gen->m68k->options->gen, gen->m68k);
+		return (address & 1) ? (val & 0xFF) : (val >> 8);
 	} else {
 		fprintf(stderr, "Unhandled read by Z80 from address %X through banked memory area (%X)\n", address, gen->z80_bank_reg << 15);
 	}
@@ -1383,9 +1423,18 @@ static void handle_reset_requests(genesis_context *gen)
 	}
 }
 
+// XBAND bus-error recovery hooks. Lives in xband.c. No-ops without xband mode.
+extern int  xband_arm_recover(void);
+extern void xband_disarm_recover(void);
+
 static void start_genesis(system_header *system, char *statefile)
 {
 	genesis_context *gen = (genesis_context *)system;
+	// Arm bus-error recovery. With the new JIT-codegen approach there's no
+	// longjmp — translate_out_of_bounds emits code that calls our recovery
+	// helper, then jmps_r to its return value (a native code pointer) or
+	// falls through to fatal_error. So no need for setjmp loop here.
+	xband_arm_recover();
 	if (statefile) {
 		//first try loading as a native format savestate
 		deserialize_buffer state;
@@ -1416,6 +1465,7 @@ static void start_genesis(system_header *system, char *statefile)
 		}
 		m68k_reset(gen->m68k);
 	}
+	xband_disarm_recover();
 	handle_reset_requests(gen);
 	return;
 }

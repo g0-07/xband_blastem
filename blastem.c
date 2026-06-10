@@ -460,9 +460,16 @@ char *parse_addr_port(char *arg)
 	return NULL;
 }
 
+#ifdef _WIN32
+extern void install_crash_handler(void);
+#endif
+
 int main(int argc, char ** argv)
 {
 	set_exe_str(argv[0]);
+#ifdef _WIN32
+	install_crash_handler();
+#endif
 	config = load_config();
 	int width = -1;
 	int height = -1;

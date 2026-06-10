@@ -1,0 +1,20 @@
+# Runtime image for headless BlastEm-XBAND smoke tests.
+# Build with the gcc:13 build image first (scripts/blastem-build.ps1), then this
+# image runs the resulting ./blastem binary under Xvfb with a dummy SDL audio
+# driver so audio init doesn't crash on missing /dev/snd.
+FROM debian:12-slim
+
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends \
+      libsdl2-2.0-0 libglew2.2 libgl1 libglu1-mesa xvfb \
+      ca-certificates iproute2 procps net-tools \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV SDL_AUDIODRIVER=dummy
+ENV DISPLAY=:99
+
+WORKDIR /work
+COPY scripts/blastem-runner.sh /usr/local/bin/blastem-runner
+RUN chmod +x /usr/local/bin/blastem-runner
+
+ENTRYPOINT ["/usr/local/bin/blastem-runner"]

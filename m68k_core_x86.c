@@ -2460,8 +2460,15 @@ void translate_m68k_move_from_sr(m68k_options *opts, m68kinst *inst, host_ea *sr
 	m68k_save_result(inst, opts);
 }
 
+// Forward decl. Lives in xband.c. No-ops when active mapper isn't XBAND.
+extern void xband_dump_state(uint32_t fault_addr);
+// Bus-error recovery: returns 0 if no recovery possible, OR a native code
+// pointer (host address in JIT arena) to resume execution at. Lives in xband.c.
+extern void *xband_try_recover_native(uint32_t fault_addr);
+
 void m68k_out_of_bounds_execution(uint32_t address)
 {
+	xband_dump_state(address);
 	fatal_error("M68K attempted to execute code at unmapped or I/O address %X\n", address);
 }
 
@@ -2469,6 +2476,24 @@ void translate_out_of_bounds(m68k_options *opts, uint32_t address)
 {
 	code_info *code = &opts->gen.code;
 	check_cycles_int(&opts->gen, address);
+	mov_ir(code, address, opts->gen.scratch1, SZ_D);
+	// First: try recovery via xband_try_recover_native. Returns a native
+	// code pointer if recovery is possible (m68k state has been modified
+	// to resume at the new PC), or 0 if no recovery. This avoids longjmp
+	// (which would be cross-function UB for __builtin_setjmp/longjmp).
+	call(code, opts->gen.save_context);
+	push_r(code, opts->gen.context_reg);
+	call_args_abi(code, (code_ptr)xband_try_recover_native, 1, opts->gen.scratch1);
+	pop_r(code, opts->gen.context_reg);
+	mov_rr(code, RAX, opts->gen.scratch1, SZ_PTR);  // RAX = recover result → scratch1
+	// If non-zero, reload context and jmp to recovered native code.
+	test_rr(code, opts->gen.scratch1, opts->gen.scratch1, SZ_PTR);
+	code_ptr no_recover = code->cur + 1;
+	jcc(code, CC_Z, code->cur + 2);
+	call(code, opts->gen.load_context);
+	jmp_r(code, opts->gen.scratch1);
+	*no_recover = code->cur - (no_recover + 1);
+	// Not recovered: fatal_error.
 	mov_ir(code, address, opts->gen.scratch1, SZ_D);
 	call_args(code, (code_ptr)m68k_out_of_bounds_execution, 1, opts->gen.scratch1);
 }

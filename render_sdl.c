@@ -18,6 +18,7 @@
 #include "png.h"
 #include "config.h"
 #include "controller_info.h"
+#include "xband_sync.h"
 
 #ifndef DISABLE_OPENGL
 #ifdef USE_GLES
@@ -1690,6 +1691,40 @@ int frame_queue_len, frame_queue_read, frame_queue_write;
 
 void render_framebuffer_updated(uint8_t which, int width)
 {
+	// Wall-clock frame limiter — gated by XBAND_FRAME_LIMIT_HZ env var.
+	// SDL audio is broken on Win11 (dummy driver only), so audio-based pacing
+	// doesn't work. Without pacing, BlastEm runs unbounded and two instances
+	// drift in VBL time → MK2 GameTalk SyncoTron fails. Force pacing here
+	// to wall-clock 60 Hz (or whatever env-var says).
+	{
+		static double next_frame_us = 0;
+		static int hz_cached = -1;
+		if (hz_cached < 0) {
+			const char *e = getenv("XBAND_FRAME_LIMIT_HZ");
+			hz_cached = (e && *e) ? atoi(e) : 0;
+		}
+		if (hz_cached > 0) {
+			Uint64 now_perf = SDL_GetPerformanceCounter();
+			Uint64 freq = SDL_GetPerformanceFrequency();
+			double now_us = (double)now_perf * 1000000.0 / (double)freq;
+			if (next_frame_us == 0) {
+				next_frame_us = now_us;
+			}
+			next_frame_us += 1000000.0 / (double)hz_cached;
+			if (next_frame_us > now_us + 100000.0) {
+				// clock jumped (e.g. paused), resync
+				next_frame_us = now_us;
+			} else if (next_frame_us > now_us) {
+				double sleep_us = next_frame_us - now_us;
+				SDL_Delay((Uint32)(sleep_us / 1000.0));
+			}
+		}
+	}
+	// VBL phase-lock with the peer BlastEm instance (1-byte send+recv per
+	// frame, blocking). If env vars XBAND_SYNC_LISTEN / XBAND_SYNC_DIAL are
+	// unset the tick is a no-op. Lives here because this function is called
+	// exactly once per rendered frame from genesis.c::vdp_frame_complete().
+	xband_sync_tick();
 	if (sync_src == SYNC_AUDIO_THREAD || sync_src == SYNC_EXTERNAL) {
 		SDL_LockMutex(frame_mutex);
 			while (frame_queue_len == 4) {

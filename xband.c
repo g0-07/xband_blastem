@@ -1,13 +1,120 @@
 #include <stdlib.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include <stdint.h>
+#include <setjmp.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include "romdb.h"
 #include "genesis.h"
 #include "tern.h"
 #include "xband.h"
+#include "xband_sync.h"
 #include "util.h"
+#include "blastem.h"  // exposes the global `config` tern_node
 
-#define BIT_ROM_HI 4
+/* ---- Bus-error recovery ----
+ *
+ * The MK2 patch deliberately faults to $FFC40D1C (via SUBA underflow), expecting
+ * a 68k BUS ERROR exception. The patch's universal exception handler at $0DBC
+ * in save_storage does cleanup + jumps to MK2's entry. On real hardware this
+ * works seamlessly. BlastEm's JIT calls m68k_out_of_bounds_execution() →
+ * fatal_error(), aborting the emulator.
+ *
+ * Recovery path: from m68k_out_of_bounds_execution, if XBAND is active and
+ * we're in the patch-active state, we:
+ *   1. Push a 14-byte 68k short-form bus-error frame onto (A7) in work_ram.
+ *   2. Set m68k PC = bus-error vector ($0000_0008 long read from save_storage,
+ *      typically $0000_0DBC).
+ *   3. Set supervisor bit in status.
+ *   4. longjmp() back to xband_recover_buf which is armed inside the JIT-entry
+ *      loop (start_genesis or handle_reset_requests). The setjmp loop catches
+ *      the longjmp and re-enters start_68k_context with the new PC.
+ *
+ * Why setjmp+longjmp rather than returning cleanly: BlastEm's JIT codegen for
+ * translate_out_of_bounds doesn't emit any continuation after the function call
+ * — fatal_error was assumed non-returning. Cleanly returning would fall off
+ * into adjacent JIT code (undefined). longjmp unwinds the JIT call stack
+ * cleanly back to the host loop. */
+/* L5 final design: NO setjmp/longjmp (cross-function __builtin_setjmp is UB).
+ * Instead: translate_out_of_bounds emits a "try recover" call followed by a
+ * conditional jmp_r to the recovered native addr. xband_try_recover_native
+ * sets m68k state and returns the native pointer for the new PC. Cleaner. */
+static volatile int xband_recover_armed = 0;
+int xband_arm_recover(void);
+void xband_disarm_recover(void);
+void *xband_try_recover_native(uint32_t fault_addr);
+
+/* ---- Patch-engine trace ----
+ *
+ * Activation: set XBAND_PATCH_TRACE=1 in the environment. Output goes to
+ * stderr (same channel as XBAND_UART_TRACE). Logs:
+ *
+ *   - Every change to a vector slot's address bytes (regs[v*4+0..2]) or to
+ *     the enable masks (kEnblL/kEnblH at regs[0x6C/6D]) or vtable base
+ *     (kVTableL/H at regs[0x68/69]).
+ *   - On each ENABLE-mask change: full dump of the active slot table —
+ *     decoded 24-bit address per enabled slot plus the 16-bit replace word
+ *     (TRAP opcode or WordReplace) currently at vecTable.
+ *   - First-of-kind match per slot: address looked up, slot index, replace
+ *     value returned to the bus.
+ *   - Periodic ~1-second summary: total lookups vs. total matches plus
+ *     per-slot match counters.
+ *
+ * Designed to surface the three open questions from
+ * docs/blastem_p2p_findings.md: (1) vecTable indexing, (2) false-positive
+ * match on game-cart code, (3) range/transition register usage. The
+ * per-slot first-match plus enable-mask dump should make all three
+ * inspectable from the log.
+ */
+static int patch_trace_enabled = -1;
+static int patch_trace_active(void)
+{
+	if (patch_trace_enabled < 0) {
+		const char *e = getenv("XBAND_PATCH_TRACE");
+		patch_trace_enabled = (e && *e && *e != '0') ? 1 : 0;
+	}
+	return patch_trace_enabled;
+}
+
+static double patch_now(void)
+{
+#ifdef _WIN32
+	static LARGE_INTEGER freq = {0}, start = {0};
+	if (freq.QuadPart == 0) {
+		QueryPerformanceFrequency(&freq);
+		QueryPerformanceCounter(&start);
+	}
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	return (double)(now.QuadPart - start.QuadPart) / (double)freq.QuadPart;
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
+static struct {
+	uint64_t slot_match_count[11];
+	uint8_t  slot_first_logged[11];
+	uint64_t total_matches;
+	uint64_t total_lookups;     // calls to xband_patch_lookup with vec_en != 0
+	double   summary_due;
+	uint16_t last_vec_en;
+} g_patch_trace = {0};
+
+#define BIT_ROM_HI       0x04   // kRomHi: XBAND-ROM appears at high cart-space, SRAM at low
+#define BIT_HERE_ASSERT  0x01   // kHereAssert (in kill register): FRED transparent — game cart visible
+#define BIT_DEC_EXCEPT   0x04   // kDecExcept (in kill register): kill on exception decode
+// Register-offset shortcuts used by update_kill's log line (full table at line ~468).
+#define KENBLL_OFF 0x6C
+#define KENBLH_OFF 0x6D
+
 
 enum {
 	PATCH0_LOW,
@@ -114,33 +221,391 @@ uint8_t xband_detect(uint8_t *rom, uint32_t rom_size)
 	return 1;
 }
 
+// Compute the mem_pointers fast-path layout for the current FRED state.
+// We use BlastEm's original layout in nearly all cases (the JIT relies on
+// non-NULL bases for ALL cart-space chunks — making them NULL causes
+// "execute code at unmapped" errors). The one deviation is the CheckCart
+// trick window: kRomHi=0 with the firmware already past XBAND-OS init
+// (saw_xband_os=1) means CheckCart is reading the lock-on cart's Genesis
+// header at $0..$1FF. In that brief window we point mem_pointers[0] at
+// game_cart so the read returns the real cart's bytes; everywhere else
+// keeps the boot-ROM mirror.
+static void xband_recompute_mempointers(genesis_context *gen)
+{
+	xband *x = gen->extra;
+	if (!gen->m68k) {
+		return; // m68k not initialised yet — get_xband will retry on first read
+	}
+	// GAME-TIME: the HERE latch is clear (FRED transparent) — the console
+	// sees the game cart across the low/mid range. The latch only changes
+	// at transAddr accesses / exception decode, never on plain register
+	// writes, so mapgame's instruction stream at low addresses survives
+	// its own ctl=$16 write and the flip lands exactly on the
+	// `jmp magicAddr.w` RTE.
+	int game_time = !x->here_latch && x->game_cart;
+	if (game_time) {
+		gen->m68k->mem_pointers[0] = x->game_cart;             // $200..$10000
+		gen->m68k->mem_pointers[1] = x->game_cart;             // $10000..$200000
+		gen->m68k->mem_pointers[2] = x->game_cart + 0x100000;  // $200000..$210000 (mask $FFFF)
+		gen->m68k->mem_pointers[3] = x->game_cart;             // $210000..$300000 + $380000..$3BC000
+	} else if (x->control & BIT_ROM_HI) {
+		// Post-init (XBAND-OS) mode.
+		gen->m68k->mem_pointers[0] = (uint16_t *)gen->save_storage;
+		gen->m68k->mem_pointers[1] = NULL;
+		gen->m68k->mem_pointers[2] = gen->cart;
+		gen->m68k->mem_pointers[3] = x->cart_space - 0x100000;
+	} else if (x->saw_xband_os && x->game_cart) {
+		// CheckCart trick: kRomHi=0 after at least one kRomHi=1 + lock-on
+		// loaded → expose game cart at low cart-space. mem_pointers[1] stays
+		// at cart_space so JIT-cached firmware code in $10000..$200000 still
+		// resolves; only $0..$10000 (where the gameID at $180 lives) flips.
+		gen->m68k->mem_pointers[0] = x->game_cart;
+		gen->m68k->mem_pointers[1] = x->cart_space;
+		gen->m68k->mem_pointers[2] = (uint16_t *)gen->save_storage;
+		gen->m68k->mem_pointers[3] = NULL;
+	} else {
+		// Initial boot mode (kRomHi=0, before any kRomHi=1 write).
+		// The XBAND boot ROM is mirrored across the full 4 MB cart space —
+		// $200000+ must be executable too (the ROM's exception vectors at
+		// $40+ point at $21F890). chunk[2] has mask=$FFFF so its base must
+		// pre-add the $200000 byte offset; chunk[3] has mask=$FFFFFF so the
+		// plain cart_space base works (full-address indexing, mirrored).
+		gen->m68k->mem_pointers[0] = x->cart_space;
+		gen->m68k->mem_pointers[1] = x->cart_space;
+		gen->m68k->mem_pointers[2] = x->cart_space + 0x100000;
+		gen->m68k->mem_pointers[3] = x->cart_space;
+	}
+}
+
 static xband *get_xband(genesis_context *gen)
 {
 	if (!gen->extra) {
 		gen->extra = gen->m68k->options->gen.memmap[0].buffer;
-		gen->m68k->mem_pointers[2] = (uint16_t *)gen->save_storage;
+		xband_recompute_mempointers(gen);
 	}
 	return gen->extra;
+}
+
+// Activated by XBAND_FRED_TRACE=1. Logs every kill/control register write and
+// changes to the safe-RAM/safe-ROM/range/transition registers. Used to find
+// missing mappings — e.g. MK2's mapgame() sets kEnFixedInternal+kEnSafeRom
+// in the control reg right before jumping into the safe-RAM region; if our
+// mapper hasn't routed that range, the JIT faults with "unmapped".
+static int fred_trace_enabled = -1;
+static int fred_trace_active(void)
+{
+	if (fred_trace_enabled < 0) {
+		const char *e = getenv("XBAND_FRED_TRACE");
+		fred_trace_enabled = (e && *e && *e != '0') ? 1 : 0;
+	}
+	return fred_trace_enabled;
+}
+
+// Bit names for the control register, decoded so the log is readable.
+static void fred_decode_ctl(uint8_t v, char *out, size_t outlen)
+{
+	int n = 0;
+	n += snprintf(out+n, outlen-n, "$%02X[", v);
+	if (v & 0x20) n += snprintf(out+n, outlen-n, "EnSNESExcept|");
+	if (v & 0x10) n += snprintf(out+n, outlen-n, "EnFixedInternal|");
+	if (v & 0x08) n += snprintf(out+n, outlen-n, "EnInternal|");
+	if (v & 0x04) n += snprintf(out+n, outlen-n, "RomHi|");
+	if (v & 0x02) n += snprintf(out+n, outlen-n, "EnSafeRom|");
+	if (v & 0x01) n += snprintf(out+n, outlen-n, "EnTwoRam|");
+	if (n > 0 && out[n-1] == '|') out[n-1] = ']';
+	else if (n < (int)outlen) out[n++] = ']';
+	if (n < (int)outlen) out[n] = 0;
 }
 
 static void update_control(genesis_context *gen, uint8_t value)
 {
 	xband *x = gen->extra;
-	if ((x->control ^ value) & BIT_ROM_HI) {
-		if (value & BIT_ROM_HI) {
-			gen->m68k->mem_pointers[0] = (uint16_t *)gen->save_storage;
-			gen->m68k->mem_pointers[1] = NULL;
-			gen->m68k->mem_pointers[2] = gen->cart;
-			gen->m68k->mem_pointers[3] = x->cart_space - 0x100000;
-		} else {
-			gen->m68k->mem_pointers[0] = x->cart_space;
-			gen->m68k->mem_pointers[1] = x->cart_space;
-			gen->m68k->mem_pointers[2] = (uint16_t *)gen->save_storage;
-			gen->m68k->mem_pointers[3] = NULL;
+	uint8_t old = x->control;
+	x->control = value;
+	if (value & BIT_ROM_HI) {
+		x->saw_xband_os = 1;  // sticky — gates the FORCE_HARD_HERE CheckCart trick
+	}
+	// Skip the CheckCart VBL noise — FredSerial flips kRomHi $00<->$04 every
+	// frame, which floods the log. Only log when bits other than RomHi change.
+	// UNGATED — non-RomHi transitions are rare and critical for L5 diagnosis.
+	if (gen->m68k && ((old ^ value) & ~BIT_ROM_HI)) {
+		char so[64], sn[64];
+		fred_decode_ctl(old, so, sizeof so);
+		fred_decode_ctl(value, sn, sizeof sn);
+		fprintf(stderr, "[xband-ctl] %s -> %s  kill=$%02X  last_pf=$%06X  A0=$%08X A7=$%08X\n",
+		        so, sn, x->kill, gen->m68k->last_prefetch_address,
+		        gen->m68k->aregs[0], gen->m68k->aregs[7]);
+		fflush(stderr);
+	}
+	// On the kEnFixedInternal transition: invalidate the JIT cache for
+	// the entire safe-RAM window. Earlier in the boot sequence the JIT
+	// may have pre-translated $3C0xxx as zero-filled instructions
+	// (because the safe-RAM alias buffer was zero). Now that the patch
+	// installer has populated save_storage and mapgame() is about to
+	// jump into the alias window, force JIT to re-translate from the
+	// current save_storage contents.
+	// NOTE: no recompute/invalidate on kEnFixedInternal changes — the
+	// OS-time/game-time map flip follows the HERE latch (see
+	// xband_set_here_latch), never a plain control-register write.
+	// mapgame writes ctl=$16 from a LOW pc and keeps executing there
+	// until its `jmp magicAddr.w`; flipping here killed its own
+	// instruction stream ("machine freeze" / black-screen regressions).
+	if ((value & 0x10) && !(old & 0x10)) {
+		// Safe-RAM alias may have been populated since the JIT cached
+		// zero-filled translations there during boot — flush it.
+		m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
+	}
+	// Snapshot dump on first kEnFixedInternal transition — kept for
+	// regression diagnostics; tiny overhead since it fires once.
+	static int snap_done = 0;
+	if (!snap_done && (value & 0x10) && !(old & 0x10)) {
+		snap_done = 1;
+		fprintf(stderr, "\n[xband-snap] === ctl gained kEnFixedInternal: $%02X -> $%02X ===\n", old, value);
+		uint8_t *ss = (uint8_t *)gen->save_storage;
+		uint8_t *sr = (uint8_t *)x->safe_ram;
+		uint8_t *so = (uint8_t *)x->safe_rom;
+		uint8_t *cs = (uint8_t *)x->cart_space;
+		fprintf(stderr, "[xband-snap] save_storage @$0000: %02X %02X %02X %02X %02X %02X %02X %02X\n",
+		        ss[0], ss[1], ss[2], ss[3], ss[4], ss[5], ss[6], ss[7]);
+		// Full 68k exception vector table at $0..$80 (32 longs). Bus
+		// error at $08, address error at $0C, line-A/F at $28/$2C, etc.
+		// The patch may have rewritten these to point at its handlers.
+		fprintf(stderr, "[xband-snap] save_storage @$0000..$007F (64-byte aligned):\n");
+		for (int row = 0; row < 8; row++) {
+			fprintf(stderr, "    $%02X:", row * 0x10);
+			for (int col = 0; col < 16; col++) {
+				fprintf(stderr, " %02X", ss[row*16 + col]);
+			}
+			fprintf(stderr, "\n");
 		}
+		fprintf(stderr, "[xband-snap] save_storage @$08B0: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+		        ss[0x8B0], ss[0x8B1], ss[0x8B2], ss[0x8B3], ss[0x8B4], ss[0x8B5], ss[0x8B6], ss[0x8B7],
+		        ss[0x8B8], ss[0x8B9], ss[0x8BA], ss[0x8BB], ss[0x8BC], ss[0x8BD], ss[0x8BE], ss[0x8BF]);
+		fprintf(stderr, "[xband-snap] safe_ram     @$08B0: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+		        sr[0x8B0], sr[0x8B1], sr[0x8B2], sr[0x8B3], sr[0x8B4], sr[0x8B5], sr[0x8B6], sr[0x8B7],
+		        sr[0x8B8], sr[0x8B9], sr[0x8BA], sr[0x8BB], sr[0x8BC], sr[0x8BD], sr[0x8BE], sr[0x8BF]);
+		fprintf(stderr, "[xband-snap] safe_rom     @$08B0: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+		        so[0x8B0], so[0x8B1], so[0x8B2], so[0x8B3], so[0x8B4], so[0x8B5], so[0x8B6], so[0x8B7],
+		        so[0x8B8], so[0x8B9], so[0x8BA], so[0x8BB], so[0x8BC], so[0x8BD], so[0x8BE], so[0x8BF]);
+		// cart_space is uint16_t array, 4 MB total. Index by byte: cs[byte_offset].
+		fprintf(stderr, "[xband-snap] cart_space   @$3008B0: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+		        cs[0x3008B0], cs[0x3008B1], cs[0x3008B2], cs[0x3008B3], cs[0x3008B4], cs[0x3008B5], cs[0x3008B6], cs[0x3008B7],
+		        cs[0x3008B8], cs[0x3008B9], cs[0x3008BA], cs[0x3008BB], cs[0x3008BC], cs[0x3008BD], cs[0x3008BE], cs[0x3008BF]);
+		// L5 deep-dive: dump save_storage around the suspected hot spots —
+		// $0D00..$0D40 covers the LEA-SUBA-RTE pattern + hereReturn,
+		// $0A50..$0A80 covers the BSR target at $0A5C.
+		fprintf(stderr, "[xband-snap] save_storage @$0D00..$0D3F:");
+		for (int i = 0x0D00; i < 0x0D40; i += 2) fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		fprintf(stderr, "\n[xband-snap] save_storage @$0A50..$0A7F:");
+		for (int i = 0x0A50; i < 0x0A80; i += 2) fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		fprintf(stderr, "\n[xband-snap] save_storage @$00FC..$0100:");
+		for (int i = 0x00FC; i < 0x0100; i += 2) fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		fprintf(stderr, "\n[xband-snap] save_storage @$0080..$00AC:");
+		for (int i = 0x0080; i < 0x00AC; i += 2) fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		// MOVEA.L ($00CC).W, A0; ADDA.L ($00F0).W, A0; JSR (A0) at $0D2A
+		// loads A0 from these two locations and JSRs to the sum. If
+		// $00CC + $00F0 = $FFC40D1C we know where the patch points.
+		fprintf(stderr, "\n[xband-snap] save_storage @$00C0..$00FC:");
+		for (int i = 0x00C0; i < 0x00FC; i += 2) fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		// $0DB0..$0DC0 = around the universal exception handler at $0DBC.
+		// Extended handler dump: $0DB0..$0E7F covers exception handler
+		// preamble + the path past $0DDE. With $1C76 (A5 source) we can
+		// follow what A5 references after MOVEA.L (d16,PC), A5.
+		fprintf(stderr, "\n[xband-snap] save_storage @$0DB0..$0E7F:");
+		for (int i = 0x0DB0; i < 0x0E80; i += 2) {
+			if ((i & 0x1F) == 0) fprintf(stderr, "\n    $%04X:", i);
+			fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		}
+		// A5 = save_storage long at $1C76 — handler's "state struct" base.
+		fprintf(stderr, "\n[xband-snap] save_storage @$1C70..$1CAF:");
+		for (int i = 0x1C70; i < 0x1CB0; i += 2) {
+			if ((i & 0x1F) == 0) fprintf(stderr, "\n    $%04X:", i);
+			fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		}
+		// safe_rom @ $5C00..$5C7F — target of patch's JSR (A0) from $0D32
+		// (MOVEA.L+ADDA.L compute A0 = $0A30_5C28 → 24-bit = $305C28 → safe_rom[$5C28]).
+		// If safe_rom is uninitialized here, patch is incomplete.
+		fprintf(stderr, "\n[xband-snap] safe_rom @$5C00..$5C7F:");
+		uint8_t *srom = (uint8_t *)x->safe_rom;
+		if (srom) {
+			for (int i = 0x5C00; i < 0x5C80; i += 2) {
+				if ((i & 0x1F) == 0) fprintf(stderr, "\n    $%04X:", i);
+				fprintf(stderr, " %02X%02X", srom[i], srom[i+1]);
+			}
+		} else {
+			fprintf(stderr, " (safe_rom is NULL!)");
+		}
+		// $0F60..$0FAF = block executing right before the JMP that lands at
+		// $000D02. last_pf=$3C0F6E was the last safe-RAM block before the
+		// transition to low-cart. We need the bytes that produced that JMP.
+		fprintf(stderr, "\n[xband-snap] save_storage @$0F60..$0FAF:");
+		for (int i = 0x0F60; i < 0x0FB0; i += 2) fprintf(stderr, " %02X%02X", ss[i], ss[i+1]);
+		fprintf(stderr, "\n");
+		fflush(stderr);
+	}
+	if ((old ^ value) & BIT_ROM_HI) {
+		xband_recompute_mempointers(gen);
+		// Narrow JIT invalidation: only the chunks whose CONTENTS actually
+		// swap between kRomHi modes (see comment in earlier session).
+		m68k_invalidate_code_range(gen->m68k, 0,        0x10000);
+		m68k_invalidate_code_range(gen->m68k, 0x200000, 0x210000);
+	}
+	// (kEnFixedInternal recompute removed — was part of the
+	// post-mapgame routing experiment that caused crashes.)
+}
+
+static void update_kill(genesis_context *gen, uint8_t value)
+{
+	xband *x = gen->extra;
+	uint8_t old = x->kill;
+	x->kill = value;
+	// Always log kill changes — they're rare (HereAssert flips a few times
+	// per game-start handover at most), and they're critical for the L5
+	// $FFC40D1C diagnosis: knowing the exact moment HereAssert goes on/off
+	// vs. the moment the patch's LEA-SUBA-RTE runs tells us whether the
+	// patch is correctly inside safe-RAM or not.
+	if (old != value && gen->m68k) {
+		m68k_context *m = gen->m68k;
+		uint8_t enbl_h = x->regs[KENBLH_OFF];
+		fprintf(stderr,
+			"[xband-kill] $%02X -> $%02X  HereAssert=%d DecExcept=%d  "
+			"ctl=$%02X  kEnblH=$%02X (zero_page=%d)  "
+			"last_pf=$%06X  A0=$%08X A7=$%08X\n",
+			old, value,
+			(value & 0x01) ? 1 : 0,
+			(value & 0x04) ? 1 : 0,
+			x->control,
+			enbl_h, (enbl_h & 0x80) ? 1 : 0,
+			m->last_prefetch_address,
+			m->aregs[0], m->aregs[7]);
+		fprintf(stderr,
+			"[xband-kill]   D0=$%08X D1=$%08X D2=$%08X D3=$%08X\n"
+			"[xband-kill]   D4=$%08X D5=$%08X D6=$%08X D7=$%08X\n",
+			m->dregs[0], m->dregs[1], m->dregs[2], m->dregs[3],
+			m->dregs[4], m->dregs[5], m->dregs[6], m->dregs[7]);
+
+		// L5 diagnosis: on the FIRST kill transition (0→4), walk the
+		// supervisor stack to recover the call-chain that led us here.
+		// If we're in spinDeath/returnToOS, the stack should show return
+		// addresses pointing at mk2.a:515 / 523 area. If we're in normal
+		// gameplay end (gamesElapsedPatch fall-through to returnToOS), the
+		// stack will be smaller. Also dump save_storage[$0..$3FF] — the
+		// 68k vector table (Reset SP/PC, Bus Error vec 2 = $08, Address
+		// Error vec 3 = $0C, TRAP #0..#15 vec 32..47 = $80..$BC) and
+		// magicAddr ($FE) — to verify FRED vector setup.
+		if (old == 0x00 && value == 0x04) {
+			uint8_t *ss = (uint8_t *)gen->save_storage;
+			fprintf(stderr, "[xband-kill]   supervisor-stack near A7=$%08X:\n", m->aregs[7]);
+			uint32_t a7 = m->aregs[7];
+			for (int i = 0; i < 64; i += 4) {
+				uint32_t addr = a7 + i;
+				if ((addr & 0xFFFF0000) == 0xFFFF0000) {
+					uint32_t off = (addr & 0xFFFE) ^ 0;  // word-aligned offset in work_ram
+					uint32_t lo = (off & 0xFFFF);
+					if (lo + 3 < 65536) {
+						uint8_t *wr = (uint8_t *)gen->work_ram;
+						uint32_t val = ((uint32_t)wr[lo ^ 1] << 24) |
+						               ((uint32_t)wr[(lo + 1) ^ 1] << 16) |
+						               ((uint32_t)wr[(lo + 2) ^ 1] << 8) |
+						               (uint32_t)wr[(lo + 3) ^ 1];
+						fprintf(stderr, "[xband-kill]     [%08X] = $%08X\n", addr, val);
+					}
+				}
+			}
+			fprintf(stderr, "[xband-kill]   save_storage vector table head:\n");
+			for (int v = 0; v < 0x40; v += 4) {
+				uint32_t val = ((uint32_t)ss[v ^ 1] << 24) |
+				               ((uint32_t)ss[(v + 1) ^ 1] << 16) |
+				               ((uint32_t)ss[(v + 2) ^ 1] << 8) |
+				               (uint32_t)ss[(v + 3) ^ 1];
+				if (val != 0) {
+					fprintf(stderr, "[xband-kill]     ss[$%02X] = $%08X  (vec #%d)\n",
+						v, val, v / 4);
+				}
+			}
+			fprintf(stderr, "[xband-kill]   save_storage TRAP vectors ($80-$BF):\n");
+			for (int v = 0x80; v < 0xC0; v += 4) {
+				uint32_t val = ((uint32_t)ss[v ^ 1] << 24) |
+				               ((uint32_t)ss[(v + 1) ^ 1] << 16) |
+				               ((uint32_t)ss[(v + 2) ^ 1] << 8) |
+				               (uint32_t)ss[(v + 3) ^ 1];
+				if (val != 0) {
+					fprintf(stderr, "[xband-kill]     ss[$%02X] = $%08X  (TRAP #%d)\n",
+						v, val, (v - 0x80) / 4);
+				}
+			}
+			fprintf(stderr, "[xband-kill]   magicAddr (ss[$FE..$101]) = $%02X%02X $%02X%02X\n",
+				ss[0xFE ^ 1], ss[0xFF ^ 1], ss[0x100 ^ 1], ss[0x101 ^ 1]);
+		}
+		fflush(stderr);
+	}
+	// NOTE: no recompute/invalidate here — kill.kHereAssert is only the
+	// REQUEST bit. The mapping follows the internal HERE latch, which
+	// changes exclusively in xband_set_here_latch (transAddr access /
+	// exception decode). A register write must never flip the map under
+	// the writer's own instruction stream.
+}
+
+// Commit pending ("soft") kill/control values to the live registers.
+// Called on every zero-page access (read, write, or execute via the
+// out-of-bounds hook) — the real FRED applies the $180-183 shadow
+// registers when the 68k touches the zero page. See findings §10.2(b).
+static void xband_apply_soft(genesis_context *gen)
+{
+	xband *x = gen->extra;
+	if (!x->soft_pending) {
+		return;
+	}
+	uint8_t pending = x->soft_pending;
+	x->soft_pending = 0;
+	if ((pending & 2) && x->soft_ctl != x->control) {
+		fprintf(stderr, "[xband-soft] APPLY ctl $%02X -> $%02X (pc=$%06X)\n",
+			x->control, x->soft_ctl,
+			gen->m68k ? gen->m68k->last_prefetch_address : 0);
+		update_control(gen, x->soft_ctl);
+	}
+	if ((pending & 1) && x->soft_kill != x->kill) {
+		fprintf(stderr, "[xband-soft] APPLY kill $%02X -> $%02X (pc=$%06X)\n",
+			x->kill, x->soft_kill,
+			gen->m68k ? gen->m68k->last_prefetch_address : 0);
+		update_kill(gen, x->soft_kill);
+	}
+	// Unconditionally restore the direct-buffer pointers: mem_pointers[0]
+	// was forced NULL when the soft write armed the trigger, and the
+	// update_* calls above only recompute when a value actually changed.
+	xband_recompute_mempointers(gen);
+	fflush(stderr);
+}
+
+// Set the internal HERE latch (see xband.h). On change: recompute the
+// direct-buffer pointers and flush JIT translations for the whole
+// flippable region. Callers are always at a safe spot (transAddr access
+// runs from $3C0xxx or through the zpexec hook; exception decode happens
+// between JIT blocks).
+static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const char *why)
+{
+	xband *x = gen->extra;
+	if (x->here_latch == new_here) {
+		return;
+	}
+	x->here_latch = new_here;
+	fprintf(stderr, "[xband-here] latch -> %d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
+		new_here, why, x->kill, x->control,
+		gen->m68k ? gen->m68k->last_prefetch_address : 0);
+	fflush(stderr);
+	xband_recompute_mempointers(gen);
+	if (gen->m68k) {
 		m68k_invalidate_code_range(gen->m68k, 0, 0x3BC000);
 	}
-	x->control = value;
+}
+
+// transAddr/magicAddr access: commit staged kill/ctl, then transfer the
+// kHereAssert REQUEST bit into the HERE latch.
+static void xband_trans_addr_hit(genesis_context *gen, const char *why)
+{
+	xband *x = gen->extra;
+	xband_apply_soft(gen);
+	xband_set_here_latch(gen, x->kill & BIT_HERE_ASSERT ? 1 : 0, why);
 }
 
 static void *xband_write_b(uint32_t address, void *context, uint8_t value)
@@ -148,18 +613,41 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (address == 0x181) {
-		x->kill = value;
-		dprintf("Write to \"soft\" kill register %X\n", value);
-	} else if (address == 0x183) {
-		update_control(gen, value);
-		dprintf("Write to \"soft\" control register %X\n", value);
+	if (address >= 0x180 && address <= 0x183) {
+		// kKillHereSoft / kCtlRegSoft — RAM-side alias of the kill/ctl
+		// register pair, same byte-lane semantics as $3BFE00-03: ODD byte
+		// = live (immediate), EVEN byte = staged until the next
+		// transAddr/magicAddr access.
+		if (address & 1) {
+			if (address & 2) {
+				update_control(gen, value);
+			} else {
+				update_kill(gen, value);
+			}
+		} else {
+			if (address & 2) {
+				x->soft_ctl = value;
+				x->soft_pending |= 2;
+			} else {
+				x->soft_kill = value;
+				x->soft_pending |= 1;
+			}
+			fprintf(stderr, "[xband-soft] %s <- $%02X staged via $%03X (pc=$%06X)\n",
+				(address & 2) ? "ctl" : "kill", value, (unsigned)address,
+				m68k->last_prefetch_address);
+		}
 	} else if ((x->control & BIT_ROM_HI && address < 0x200000) || (address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
 		gen->save_storage[(address & 0xFFFF) ^ 1] = value;
 		m68k_handle_code_write(address, m68k);
-		//TODO: handle code at mirror addresses
+		// Per-write safe-RAM-mirror invalidation removed — was generating
+		// JIT garbage on every patch-install byte, exhausting the arena.
+		// We rely on the bulk m68k_invalidate_code_range() in
+		// update_control() at the kEnFixedInternal transition instead.
 	} else {
-		printf("Unhandled write to cartridge area %X: %X\n", address, value);
+		// Silently drop. Real hardware: writes to cart space when ROM is
+		// not writable (no SRAM mapper at this addr) are bus-dropped. The
+		// "Unhandled" spam is noise — kHereAssert path or post-XBAND-OS
+		// writes to game-cart-ROM addresses are normal.
 	}
 	return context;
 }
@@ -174,16 +662,17 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (address == 0x180 || address == 0x182) {
+	if (address >= 0x180 && address <= 0x183) {
+		// Word write to the soft alias: low byte lands on the odd (live)
+		// lane — matches the hardware bus behaviour.
 		return xband_write_b(address | 1, context, value);
 	} else if ((x->control & BIT_ROM_HI && address < 0x200000) || (address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
 		gen->save_storage[address & 0xFFFE] = value;
 		gen->save_storage[(address & 0xFFFE) | 1] = value >> 8;
 		m68k_handle_code_write(address, m68k);
-		//TODO: handle code at mirror addresses
 		return context;
 	}
-	printf("Unhandled write to %X: %X\n", address, value);
+	// Silently drop (see byte variant for rationale).
 	return context;
 }
 
@@ -192,12 +681,302 @@ static void *xband_write_hi_w(uint32_t address, void *context, uint16_t value)
 	return xband_write_w(address | 0x200000, context, value);
 }
 
+/* FRED safe-RAM at $3C0000-$3FFFFF.
+ *
+ * Real hardware: a 64+ KB internal SRAM in the FRED chip, exposed via
+ * kSafeRamBase/Bnd at a 68k window of the patch's choosing, gated by
+ * kEnFixedInternal in the control register. Patches like MK2 use this
+ * for game-aware code that mapgame() jumps into after VS-screen.
+ *
+ * Our emulation: a flat 256 KB buffer always live at $3C0000-$3FFFFF,
+ * exposed via the standard memmap_chunk with direct JIT buffer access
+ * (see info.map[5] in xband_configure_rom). No per-access functions
+ * needed — same model as Genesis main work_ram. The kSafeRamBase/Bnd
+ * registers are still tracked in regs[] for diagnostic purposes but
+ * we don't enforce the gating — accuracy isn't needed to pass the
+ * mapgame fault.
+ */
+
+/* FRED patch-vector engine (11 vectors V0..V10).
+ *
+ * Each vector slot holds a 24-bit byte-address split across regs[vec*4 + {0,1,2}]:
+ *   regs[+0] = (byte_addr >> 1)  & 0xFF        (bits  8: 1)
+ *   regs[+1] = (byte_addr >> 9)  & 0xFF        (bits 16: 9)
+ *   regs[+2] = ((byte_addr>>17) & 0x7F) | 0x60 (bits 23:17 + Sega flag)
+ *
+ * Enable bits live in regs[0x6C] (kEnblL = V0..V7) and regs[0x6D] (kEnblH bits
+ * [2:0] = V8..V10). On match the FRED chip injects the 16-bit value at the
+ * vecTable in 68k-RAM: byte address (kVTableL/H << 5) + vec*2. For PatchVector
+ * entries that value is "TRAP #vec" opcode (0x4E40 | vec); for WordReplace it's
+ * an arbitrary 16-bit word. Either way we just return work_ram[(vtable<<4) + vec].
+ *
+ * This emulates the silicon-level data-bus override on every cart-space read.
+ * Mirrors the HDL implementation in hdl/fred_mapper/patch_engine.sv.
+ */
+#define KVTABLE_L_OFF 0x68
+#define KVTABLE_H_OFF 0x69
+
+static int xband_patch_lookup(xband *x, uint32_t address)
+{
+	uint16_t vec_en = x->regs[KENBLL_OFF] | ((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
+	if (!vec_en) {
+		return -1;
+	}
+	if (patch_trace_active()) {
+		g_patch_trace.total_lookups++;
+	}
+	uint8_t a0 = (address >> 1) & 0xFF;
+	uint8_t a1 = (address >> 9) & 0xFF;
+	uint8_t a2 = ((address >> 17) & 0x7F) | 0x60;
+	for (int v = 0; v < 11; v++) {
+		if (!(vec_en & (1 << v))) continue;
+		if (x->regs[v*4+0] == a0 && x->regs[v*4+1] == a1 && x->regs[v*4+2] == a2) {
+			if (patch_trace_active()) {
+				g_patch_trace.slot_match_count[v]++;
+				g_patch_trace.total_matches++;
+				if (!g_patch_trace.slot_first_logged[v]) {
+					g_patch_trace.slot_first_logged[v] = 1;
+					fprintf(stderr,
+						"[xband-patch] @%.3fs FIRST MATCH V%-2d addr=$%06X\n",
+						patch_now(), v, address);
+				}
+			}
+			return v;
+		}
+	}
+	return -1;
+}
+
+/* Periodic summary printer — call from any patch-engine register write so we
+ * don't add extra timing in the hot lookup path. Once per second. */
+static void patch_trace_summary_maybe(void)
+{
+	if (!patch_trace_active()) return;
+	double now = patch_now();
+	if (g_patch_trace.summary_due == 0) {
+		g_patch_trace.summary_due = now + 1.0;
+		return;
+	}
+	if (now < g_patch_trace.summary_due) return;
+	g_patch_trace.summary_due = now + 1.0;
+	fprintf(stderr,
+		"[xband-patch] @%.3fs SUMMARY lookups=%llu matches=%llu",
+		now,
+		(unsigned long long)g_patch_trace.total_lookups,
+		(unsigned long long)g_patch_trace.total_matches);
+	for (int v = 0; v < 11; v++) {
+		if (g_patch_trace.slot_match_count[v]) {
+			fprintf(stderr, " V%d=%llu", v,
+				(unsigned long long)g_patch_trace.slot_match_count[v]);
+		}
+	}
+	fputc('\n', stderr);
+}
+
+/* Decode all enabled slots and dump current address+replace state. Called
+ * from xband_reg_write_b on enable-mask transitions. Forward-declared here
+ * because it has to know about xband_patch_data, which is defined just
+ * after xband_patch_lookup. */
+static uint16_t xband_patch_data(xband *x, genesis_context *gen, int vec);
+static void patch_trace_dump_slots(xband *x, genesis_context *gen, const char *reason)
+{
+	if (!patch_trace_active()) return;
+	uint16_t vec_en = x->regs[KENBLL_OFF] | ((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
+	uint16_t vtable16 = x->regs[KVTABLE_L_OFF] | ((uint16_t)x->regs[KVTABLE_H_OFF] << 8);
+	fprintf(stderr,
+		"[xband-patch] @%.3fs %s vec_en=%03X vtable=%04X (work_ram word base=%05X)\n",
+		patch_now(), reason, vec_en, vtable16, ((uint32_t)vtable16 << 4) & 0x7FFF);
+	for (int v = 0; v < 11; v++) {
+		if (!(vec_en & (1 << v))) continue;
+		uint32_t a = ((uint32_t)x->regs[v*4+0] << 1)
+		           | ((uint32_t)x->regs[v*4+1] << 9)
+		           | ((uint32_t)(x->regs[v*4+2] & 0x7F) << 17);
+		uint16_t replace = xband_patch_data(x, gen, v);
+		fprintf(stderr,
+			"[xband-patch]   V%-2d addr=$%06X regs=%02X.%02X.%02X replace=%04X\n",
+			v, a, x->regs[v*4+0], x->regs[v*4+1], x->regs[v*4+2], replace);
+	}
+}
+
+/* Mirror the FRED patch-vector bus override into the game_cart buffer.
+ *
+ * The real chip overrides the DATA BUS when the 68k fetches a configured
+ * address — the patch points are GAME-ROM addresses (e.g. MK2's $349C /
+ * $2AFDA), and the override turns the fetched word into a TRAP opcode so
+ * the patch handler runs in place of the original instruction. Our JIT
+ * executes game code straight from the game_cart buffer, bypassing the
+ * function-path lookup entirely, so we write the replacement word INTO
+ * the buffer while the vector is enabled (original preserved for
+ * restore) and flush the JIT translation of that spot. */
+static void xband_sync_patch_overlays(genesis_context *gen)
+{
+	xband *x = gen->extra;
+	if (!x->game_cart || !gen->m68k) {
+		return;
+	}
+	// ATOMIC RESYNC: restore ALL active overlays first (reverse order —
+	// LIFO, so stacked overlays on the same address unwind correctly),
+	// then apply the wanted set fresh. The incremental per-slot update
+	// corrupted overlay_orig during re-installs: slot registers are
+	// programmed byte-by-byte, so this sync sees transient addresses,
+	// and capturing "orig" at a spot still covered by ANOTHER slot's
+	// active overlay stored a TRAP word as the original — permanently
+	// trashing the game ROM buffer on restore (second-match reset bug).
+	for (int v = 10; v >= 0; v--) {
+		if (!x->overlay_active[v]) {
+			continue;
+		}
+		uint32_t off = (x->overlay_addr[v] & x->game_cart_mask) >> 1;
+		if (x->game_cart[off] != x->overlay_orig[v]) {
+			x->game_cart[off] = x->overlay_orig[v];
+			m68k_invalidate_code_range(gen->m68k,
+				x->overlay_addr[v] & ~1u, (x->overlay_addr[v] & ~1u) + 2);
+		}
+		x->overlay_active[v] = 0;
+	}
+	uint16_t vec_en = x->regs[KENBLL_OFF] | ((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
+	for (int v = 0; v < 11; v++) {
+		// Slot byte2: bits $60 are the Sega tag (always set on a valid
+		// slot — the lookup ORs them into the comparison), the actual
+		// address bits 17+ are the low 5 bits.
+		uint32_t addr = ((uint32_t)x->regs[v*4+0] << 1)
+		              | ((uint32_t)x->regs[v*4+1] << 9)
+		              | ((uint32_t)(x->regs[v*4+2] & 0x1F) << 17);
+		int matchable = (x->regs[v*4+2] & 0xE0) == 0x60;
+		if (!matchable || !((vec_en >> v) & 1)) {
+			continue;
+		}
+		uint32_t off = (addr & x->game_cart_mask) >> 1;
+		uint16_t replace = xband_patch_data(x, gen, v);
+		x->overlay_addr[v] = addr;
+		x->overlay_orig[v] = x->game_cart[off];
+		x->overlay_active[v] = 1;
+		if (x->game_cart[off] != replace) {
+			x->game_cart[off] = replace;
+			m68k_invalidate_code_range(gen->m68k, addr & ~1u, (addr & ~1u) + 2);
+		}
+	}
+}
+
+static uint16_t xband_patch_data(xband *x, genesis_context *gen, int vec)
+{
+	uint16_t vtable16 = x->regs[KVTABLE_L_OFF] | ((uint16_t)x->regs[KVTABLE_H_OFF] << 8);
+	uint32_t word_idx = ((uint32_t)vtable16 << 4) + (uint32_t)vec;
+	word_idx &= 0x7FFF;  // 64 KB SRAM = 32 K words
+	// FRED reads vector replacement words from XBAND-SRAM (save_storage),
+	// not Genesis main work_ram. The patch installer writes TRAP/BRA/RTS
+	// opcodes there at byte offset (vtable << 5) + vec*2 = (word_idx * 2).
+	// Verified 2026-05-03 by snapshot dump comparing both buffers at the
+	// vtable index — work_ram had garbage, save_storage had the real
+	// trap-replacement words ($4E47/$4E46/$4E40..$4E45/$6054/$4E75/$4E75).
+	return ((uint16_t *)gen->save_storage)[word_idx];
+}
+
 static uint16_t xband_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	//TODO: actually do something intelligent here
+	// FRED patch engine runs on every cart read regardless of mode. When
+	// any vector matches the FRED chip overrides the data bus with the
+	// 16-bit word from work_ram[(vtable<<4)+vec] — typically a TRAP opcode
+	// (0x4E40 | vec) for jump-to-handler-style patches, but firmware can
+	// also store arbitrary words for WordReplace patches.
+	int vec = xband_patch_lookup(x, address);
+	if (vec >= 0) {
+		return xband_patch_data(x, gen, vec);
+	}
+	if (address < 0x200) {
+		// transAddr/magicAddr access (FRED regs $38/$39/$3A, same encoding
+		// as the patch vector slots): commit staged kill/ctl AND transfer
+		// the kHereAssert request into the HERE latch. This is the
+		// patches' `tst magicAddr.w` / GameID.c's "EXTREMELY magic"
+		// `move.w 0x64,d0` trigger. NOT every zero-page access —
+		// mapgame's `tst 0.w` must not flip early.
+		uint32_t trans = ((uint32_t)x->regs[0x38] << 1) |
+		                 ((uint32_t)x->regs[0x39] << 9) |
+		                 ((uint32_t)(x->regs[0x3A] & 0x7F) << 17);
+		if (!trans) {
+			trans = 0xFE; // canonical magicAddr when registers unset
+		}
+		if ((address & ~1u) == (trans & ~1u)) {
+			xband_trans_addr_hit(gen, "transAddr data access");
+		}
+		// NOTE: NO here-latch flip on exception decode. With bigcart=0
+		// (MK2 is 3 MB — shell.a:842 `comein: rts / goaway: rte`) there
+		// is no ghosting during gameplay at all: the exception vectors
+		// come from the always-active zero-page mirror, game-time patch
+		// handlers live in the always-mapped fixed $3C0000 window, and
+		// the patch VBL chains into the GAME's own VBL at a low address —
+		// which must still read the cart. Flipping the latch here hid
+		// the cart under that chain (illegal instruction → OS reset).
+		// Trace exception-vector fetches in patch context (game patch
+		// installed = vtable set). Shows which exception fires inside a
+		// patch handler — the crash-to-OS path reads vec 2/3 at $08/$0C.
+		if (x->here_latch && address >= 0x08 && address < 0x40 &&
+		    x->regs[KVTABLE_L_OFF]) {
+			static int vec_log = 0;
+			if (vec_log < 20) {
+				vec_log++;
+				uint16_t *ss16 = (uint16_t *)gen->save_storage;
+				fprintf(stderr, "[xband-vec] read vec $%02X -> $%04X%04X (pc=$%06X latch=1)\n",
+					(unsigned)address, ss16[(address & ~3u) >> 1], ss16[((address & ~3u) >> 1) + 1],
+					m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+		}
+	}
+	// FRED zero-page mirror. When kEnblH bit 7 (zero_page_enable) is set,
+	// the FRED chip routes the entire 68k vector table area $0..$FF to its
+	// internal RAM (= save_storage in our model), REGARDLESS of kHereAssert.
+	// This is what allows the MK2 patch's bus-error trick to work: the
+	// patch installs handler-pointers at $04..$2C (Reset PC, BusError vec 2 = $08,
+	// AddrError, etc.), all → $00000DBC (universal handler in save_storage).
+	// When LEA-SUBA underflows A0 to $FFC40D1C, JMP (A0) faults, CPU reads
+	// vector $08 from save_storage → $0DBC → handler runs (also in save_storage
+	// via zero_page mirror).
+	//
+	// Without zero_page_enable=1, the same range goes through normal cart
+	// routing (game_cart if HereAssert, etc.).
+	uint8_t kenblh = x->regs[KENBLH_OFF];
+	if ((kenblh & 0x80) && address < 0x100) {
+		return ((uint16_t *)gen->save_storage)[address >> 1];
+	}
+	// Legacy narrow routing — kept as fallback for when zero_page_enable=0
+	// but kRomHi=1 (early init phase). TRAP vectors and magicAddr only.
+	if ((x->control & BIT_ROM_HI) &&
+	    ((address >= 0x80 && address < 0xAC) ||
+	     (address >= 0xFE && address < 0x100))) {
+		return ((uint16_t *)gen->save_storage)[address >> 1];
+	}
+	// GAME-TIME routing: the HERE latch is clear (FRED transparent) — the
+	// console sees the game cart across the low/mid range. Mirrors the
+	// game_time branch in xband_recompute_mempointers; this function-path
+	// variant covers the chunks whose mem_pointers stay NULL. Note this
+	// uses the LATCH, not kill.kHereAssert (which is only the request —
+	// see xband.h). The zero-page mirror above still wins for $0..$FF.
+	if (!x->here_latch && x->game_cart && address < 0x3BC000) {
+		return x->game_cart[(address & x->game_cart_mask) >> 1];
+	}
+	// FORCE_HARD_HERE CheckCart trick (Catapult source GameID.c:228+):
+	// Once the firmware has flipped to XBAND-OS mode (kRomHi=1) at least
+	// once, a transient kRomHi=0 means it's running CheckCart from main RAM
+	// and reading the lock-on cart's Genesis header at $0..$1FF. During this
+	// narrow window low cart-space reads must come from the game cart, not
+	// the XBAND boot ROM mirror.
+	if (x->saw_xband_os && !(x->control & BIT_ROM_HI) && x->game_cart && address < 0x200) {
+		return x->game_cart[(address & x->game_cart_mask) >> 1];
+	}
+	// kRomHi=1 (post-init XBAND-OS mode): low cart-space serves XBAND-SRAM
+	// (firmware accesses its own profile/news/patch storage at $0..$10000),
+	// while mid+high serves the XBAND-ROM mirror.
+	if (x->control & BIT_ROM_HI) {
+		if (address < 0x10000) {
+			return ((uint16_t *)gen->save_storage)[address >> 1];
+		}
+		return x->cart_space[address >> 1];
+	}
+	// Boot/default mode (kRomHi=0): full XBAND boot ROM mirrored across cart.
 	return x->cart_space[address >> 1];
 }
 
@@ -212,22 +991,90 @@ static uint8_t xband_read_b(uint32_t address, void *context)
 	return address & 1 ? val : val >> 8;
 }
 
+// VDP-region patch-engine intercept. The MK2 patch's vectors V0..V10 point
+// at addresses $C0349C..$C2AFDA — those are in 68k VDP region ($C00000-
+// $DFFFFF). The FRED chip on real hardware intercepts those reads before
+// VDP gets them and returns the configured TRAP word, which triggers the
+// patch's runtime hooks (RNG-sync, input forwarding). In our emulation
+// the VDP chunk goes via the base map, so patch_engine never fires for
+// these addresses. This wrapper inserts patch_engine FIRST and falls
+// through to vdp_port_read if no vector matches.
+// Forward decls — genesis.c functions.
+extern uint16_t vdp_port_read(uint32_t vdp_port, m68k_context *context);
+extern uint8_t  vdp_port_read_b(uint32_t vdp_port, m68k_context *context);
+extern m68k_context *vdp_port_write(uint32_t vdp_port, m68k_context *context, uint16_t value);
+extern m68k_context *vdp_port_write_b(uint32_t vdp_port, m68k_context *context, uint8_t value);
+
+static uint16_t xband_read_vdp_w(uint32_t address, void *context)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	int vec = xband_patch_lookup(x, address);
+	if (vec >= 0) {
+		return xband_patch_data(x, gen, vec);
+	}
+	// Fall through to normal VDP read (with VDP's expected 21-bit mask).
+	return vdp_port_read(address & 0x1FFFFF, m68k);
+}
+
+static uint8_t xband_read_vdp_b(uint32_t address, void *context)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	int vec = xband_patch_lookup(x, address);
+	if (vec >= 0) {
+		uint16_t val = xband_patch_data(x, gen, vec);
+		return (address & 1) ? (val & 0xFF) : (val >> 8);
+	}
+	return vdp_port_read_b(address & 0x1FFFFF, m68k);
+}
+
 static uint8_t xband_read_hi_b(uint32_t address, void *context)
 {
 	return xband_read_b(address | 0x200000, context);
 }
 
+/* FRED register-byte offset within the $3BC000 window. Accepts BOTH even-byte
+ * (UDS) and odd-byte (LDS) accesses — FredSerial does MOVE.B at the even
+ * address (e.g. $3BC120 for kTxBuff), the original XBAND firmware did MOVE.B
+ * at the odd address. The actual register is byte-wide either way. Mirrors
+ * `offset` in hdl/fred_mapper/register_bank.sv. */
+static inline uint32_t fred_off(uint32_t address) { return address & 0x1FE; }
+
+/* FredSerial UART-related register offsets (relative to $3BC000). Values
+ * match docs/fred_registers.md and hdl/fred_mapper/register_bank.sv. */
+#define FRED_OFF_KMSTATUS1     0x118  // kMStatus1     (write — UART control)
+#define FRED_OFF_KTXBUFF       0x120  // kTxBuff       (write — TX byte)
+#define FRED_OFF_KRXBUFF       0x128  // kRxBuff       (read  — RX byte)
+#define FRED_OFF_KREADMSTATUS2 0x130  // kReadMStatus2 (read  — rxReady etc)
+#define FRED_OFF_KREADMSTATUS1 0x140  // kReadMStatus1 (read  — txEmpty/full)
+#define FRED_OFF_KGUARD        0x148  // kGuard        (write — modem guard)
+#define FRED_OFF_KBCNT         0x150  // kBCnt         (write — baud lo)
+#define FRED_OFF_KBCNT_HI      0x152  // kBCnt+2       (write — baud hi)
+#define FRED_OFF_KMSTATUS2     0x158  // kMStatus2     (write — UART control 2)
+
 static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
-	if (!(address & 1)) {
-		printf("Ignoring write to even address %X: %X\n", address, value);
-		return context;
-	}
 	xband *x = get_xband(gen);
+	uint32_t reg_off = fred_off(address);
+
 	if (address < 0x3BFE00) {
-		uint32_t offset = (address - 0x3BC001) / 2;
+		// UART register dispatch first — these have semantic side effects
+		// beyond plain storage.
+		switch (reg_off) {
+		case FRED_OFF_KMSTATUS1:     xband_uart_write_control1(&x->uart, value); return context;
+		case FRED_OFF_KTXBUFF:       xband_uart_write_tx      (&x->uart, value); return context;
+		case FRED_OFF_KGUARD:        /* informational, ignore */                 return context;
+		case FRED_OFF_KBCNT:         xband_uart_write_baud_lo (&x->uart, value); return context;
+		case FRED_OFF_KBCNT_HI:      xband_uart_write_baud_hi (&x->uart, value); return context;
+		case FRED_OFF_KMSTATUS2:     xband_uart_write_control2(&x->uart, value); return context;
+		}
+		// Generic register storage (patch vectors, range regs, vtable etc).
+		uint32_t offset = reg_off / 2;
 		if (offset < XBAND_REGS) {
 			switch (offset)
 			{
@@ -241,18 +1088,159 @@ static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 				value = value & 0xFE;
 				break;
 			}
+			uint8_t old = x->regs[offset];
 			x->regs[offset] = value;
 			dprintf("Write to register %X(%d): %X\n", address, offset, value);
+			if (fred_trace_active() && old != value) {
+				const char *name = NULL;
+				switch (offset) {
+				case 0x40: name = "kRangeL";        break;
+				case 0x41: name = "kRangeM";        break;
+				case 0x42: name = "kRangeH";        break;
+				case 0x50: name = "kTrBL";          break;
+				case 0x51: name = "kTrBH";          break;
+				case 0x52: name = "kTrM";           break;
+				case 0x60: name = "kSafeRamBaseL";  break;
+				case 0x61: name = "kSafeRamBaseH";  break;
+				case 0x64: name = "kSafeRamBndL";   break;
+				case 0x65: name = "kSafeRamBndH";   break;
+				case 0x68: name = "kVTableL";       break;
+				case 0x69: name = "kVTableH";       break;
+				case 0x70: name = "kSafeRomBnd";    break;
+				case 0x74: name = "kSafeRomBase";   break;
+				}
+				if (name) {
+					fprintf(stderr, "[xband-fred] %-14s $%02X -> $%02X\n", name, old, value);
+				}
+			}
+			// SafeRam-window registers ($60/$61 base, $64/$65 bound): log
+			// only. The window does NOT change the live low-memory routing
+			// (the installer programs it from low addresses with ctl=$04 —
+			// flipping here pulled the rug from under its own feet). The
+			// map only flips on kill/ctl changes (kEnFixedInternal gate).
+			if (old != value && (offset == 0x60 || offset == 0x61 ||
+			                     offset == 0x64 || offset == 0x65)) {
+				uint32_t nb = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
+				uint32_t nd = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+				fprintf(stderr, "[xband-window] SafeRam window now [$%06X..$%06X) (reg $%02X <- $%02X, pc=$%06X)\n",
+					nb, nd, offset, value,
+					gen->m68k ? gen->m68k->last_prefetch_address : 0);
+				fflush(stderr);
+			}
+			// Ungated kEnblL/H logging — these gate patch_engine + the
+			// $0..$FFFF "soft mirror" (kEnblH bit 7 = zero_page_enable).
+			// Critical for the L5 diagnosis of low-cart routing.
+			if (old != value && (offset == KENBLL_OFF || offset == KENBLH_OFF)) {
+				m68k_context *mctx = gen->m68k;
+				fprintf(stderr,
+					"[xband-enbl] %s $%02X -> $%02X  kill=$%02X ctl=$%02X  last_pf=$%06X\n",
+					offset == KENBLL_OFF ? "kEnblL" : "kEnblH",
+					old, value, x->kill, x->control,
+					mctx ? mctx->last_prefetch_address : 0);
+				if (mctx) {
+					fprintf(stderr,
+						"[xband-enbl]   D0=$%08X D1=$%08X D2=$%08X D3=$%08X\n"
+						"[xband-enbl]   D4=$%08X D5=$%08X D6=$%08X D7=$%08X\n"
+						"[xband-enbl]   A0=$%08X A1=$%08X A2=$%08X A3=$%08X\n"
+						"[xband-enbl]   A4=$%08X A5=$%08X A6=$%08X A7=$%08X\n",
+						mctx->dregs[0], mctx->dregs[1], mctx->dregs[2], mctx->dregs[3],
+						mctx->dregs[4], mctx->dregs[5], mctx->dregs[6], mctx->dregs[7],
+						mctx->aregs[0], mctx->aregs[1], mctx->aregs[2], mctx->aregs[3],
+						mctx->aregs[4], mctx->aregs[5], mctx->aregs[6], mctx->aregs[7]);
+				}
+				fflush(stderr);
+			}
+			// Patch-engine writes can change which 68k addresses get bus-
+			// overrides, so we have to invalidate any cached translations
+			// that overlap. Affects vector slots (0..43, 11 × 4 bytes) and
+			// the kEnblL/kEnblH enable masks. Only invalidate when the value
+			// actually changed — the FredSerial install loop touches the
+			// same bytes repeatedly during patch installation.
+			// L5: SKIP invalidation for KENBLL/KENBLH writes that happen
+			// mid-JIT-block — the MK2 patch's universal handler does a
+			// BSR to a subroutine that writes both registers, and the
+			// invalidation patched the currently-executing block which
+			// triggered a JIT control-flow crash. The bit 7 of kEnblH
+			// (zero_page_enable) is the only bit that affects routing,
+			// and the patch keeps it set throughout — invalidation isn't
+			// needed for disabling vectors mid-flight.
+			int kenbl_bit7_changed = (offset == KENBLH_OFF) && ((old ^ value) & 0x80);
+			int patch_changed = old != value && (
+				offset < 44 ||
+				kenbl_bit7_changed
+			);
+			int vtable_changed = old != value && (
+				offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF
+			);
+			if (patch_changed) {
+				m68k_invalidate_code_range(m68k, 0, 0x3BC000);
+			}
+			// Keep the game_cart TRAP overlays in sync with the slot
+			// addresses, enable masks and vtable pointer.
+			if (old != value && (offset < 44 ||
+			                     offset == KENBLL_OFF || offset == KENBLH_OFF ||
+			                     offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF)) {
+				xband_sync_patch_overlays(gen);
+			}
+			if (patch_trace_active() && (patch_changed || vtable_changed)) {
+				if (offset < 44) {
+					int slot = offset / 4;
+					int byte = offset % 4;
+					fprintf(stderr,
+						"[xband-patch] @%.3fs slot V%-2d byte%d <- %02X (was %02X)\n",
+						patch_now(), slot, byte, value, old);
+				} else if (offset == KENBLL_OFF || offset == KENBLH_OFF) {
+					uint16_t new_en =
+						x->regs[KENBLL_OFF] |
+						((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
+					fprintf(stderr,
+						"[xband-patch] @%.3fs ENABLE byte=%s <- %02X (was %02X) -> vec_en=%03X\n",
+						patch_now(),
+						offset == KENBLL_OFF ? "kEnblL" : "kEnblH",
+						value, old, new_en);
+					if (new_en != g_patch_trace.last_vec_en) {
+						g_patch_trace.last_vec_en = new_en;
+						patch_trace_dump_slots(x, gen, "ENABLE-CHANGE");
+					}
+				} else if (offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF) {
+					fprintf(stderr,
+						"[xband-patch] @%.3fs VTABLE byte=%s <- %02X (was %02X)\n",
+						patch_now(),
+						offset == KVTABLE_L_OFF ? "kVTableL" : "kVTableH",
+						value, old);
+				}
+				patch_trace_summary_maybe();
+			}
 		} else {
 			printf("Unhandled register write %X: %X\n", address, value);
 		}
 	} else {
+		// KILL / CONTROL block at $3BFE00..$3BFE03. BYTE-LANE SEMANTICS:
+		// the ODD byte is the LIVE register (immediate effect — used by
+		// code running from safe locations: ReadGameID's `kControlReg+1`,
+		// the boot swapper's word write whose low byte lands on the odd
+		// lane, goaway1's $3BFE01). The EVEN byte is the STAGED register —
+		// committed on the next transAddr/magicAddr access (mapgame's
+		// `move.b #$16,kDefaultControl+kControlReg` runs from LOW
+		// addresses; an immediate flip would pull the mapping from under
+		// its own instruction stream, so it stages and commits via
+		// `jmp magicAddr.w`).
 		if (address == 0x3BFE01) {
-			x->kill = value;
+			update_kill(gen, value);
 			dprintf("Write to kill register %X\n", value);
 		} else if (address == 0x3BFE03) {
 			update_control(gen, value);
 			dprintf("Write to control register %X\n", value);
+		} else if (address == 0x3BFE00) {
+			x->soft_kill = value;
+			x->soft_pending |= 1;
+			fprintf(stderr, "[xband-soft] kill <- $%02X staged via $3BFE00 (pc=$%06X)\n",
+				value, m68k->last_prefetch_address);
+		} else if (address == 0x3BFE02) {
+			x->soft_ctl = value;
+			x->soft_pending |= 2;
+			fprintf(stderr, "[xband-soft] ctl <- $%02X staged via $3BFE02 (pc=$%06X)\n",
+				value, m68k->last_prefetch_address);
 		} else {
 			printf("Unhandled register write %X: %X\n", address, value);
 		}
@@ -269,30 +1257,105 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
-	if (!(address & 1)) {
-		printf("Read from even address %X\n", address);
-		return gen->header.get_open_bus_value(&gen->header) >> 8;
-	}
 	xband *x = get_xband(gen);
+	uint32_t reg_off = fred_off(address);
+
 	if (address < 0x3BFE00) {
-		uint32_t offset = (address - 0x3BC001) / 2;
+		// Game-time RX pacing (see xband.h rx_budget): replenish the
+		// per-frame byte budget on vcounter wrap; while the game runs
+		// (HERE latch clear) the firmware may only see ~4 new bytes per
+		// frame — the real 2400-baud arrival rate the SyncoTron's
+		// VCnt-arrival validation is built around.
+		// Frame position derived from the CPU master-clock cycle, NOT the
+		// VDP's vcounter: BlastEm only advances the VDP at sync points, so
+		// vcounter jumps in batches — but the patches' waitForSlaveEcho
+		// polls the FRED VCnt every tick and BAILS if it advances by more
+		// than +1 ("Check that VCnt is just 1 higher"). The cycle count is
+		// continuous and monotonic. NTSC: 3420 MCLK/line × 262 lines.
+		uint32_t mclk_frame = 3420u * 262u;
+		uint32_t frame_no  = m68k->current_cycle / mclk_frame;
+		uint32_t frame_pos = m68k->current_cycle % mclk_frame;
+		x->frame_parity = frame_no & 1;
+		if ((uint16_t)frame_no != x->rx_last_vcounter) {
+			x->rx_last_vcounter = (uint16_t)frame_no;
+			x->rx_budget = 4;
+		}
+		// UART register dispatch: live status + FIFO pop.
+		switch (reg_off) {
+		case FRED_OFF_KRXBUFF:
+			if (!x->here_latch) {
+				if (!x->rx_budget) {
+					return 0;
+				}
+				x->rx_budget--;
+			}
+			return xband_uart_read_rx(&x->uart);
+		case FRED_OFF_KREADMSTATUS1:  return xband_uart_read_status1(&x->uart);
+		case FRED_OFF_KREADMSTATUS2: {
+			// Bit 3 = frame-parity toggle (see xband.h frame_parity) —
+			// merged into RX timestamps by the patches' rxAsync.
+			uint8_t s2 = (x->frame_parity ? 0x08 : 0x00);
+			if (!x->here_latch && !x->rx_budget) {
+				return s2; // rxReady=0 — budget exhausted this frame
+			}
+			return xband_uart_read_status2(&x->uart) | s2;
+		}
+		}
+		// Generic register-array readback.
+		uint32_t offset = reg_off / 2;
+		// statusbits ($3BC0FB → offset $7D): live FRED map-state, NOT the
+		// static power-on value. The patches' `goaway` routine does
+		// `move.b statusbits,d0; bmi.s goaway1` — bit 7 selects which of
+		// two map-restore paths to take. The old hardcoded regs[$7D]=$80
+		// forced the wrong path (kill=$05) and crashed every game start.
+		// bit 7 = current HereAssert, bits 0-2 = map-toggle counter (we
+		// keep it at 0; comein/goaway store and diff it, 0==0 is
+		// consistent).
+		if (offset == 0x7D) {
+			uint8_t sb = (x->kill & BIT_HERE_ASSERT) ? 0x80 : 0x00;
+			static int sb_log = 0;
+			if (sb_log < 10) {
+				sb_log++;
+				fprintf(stderr, "[xband-fred] statusbits read -> $%02X (kill=$%02X pc=$%06X)\n",
+					sb, x->kill, m68k->last_prefetch_address);
+			}
+			return sb;
+		}
+		// FRED V-sync counters — LIVE values from the VDP raster position.
+		// The GameTalk SyncoTron measures byte-arrival timing against
+		// these (readVCnt=$5D comparisons, defer-early/late windows); a
+		// static value fails every sync validation and EstablishSynch
+		// restarts forever (the "Akklaim logo hang" loop).
+		// kReadSerialVCnt ($9C) counts 0..$C3 per frame (~85.3 µs/tick,
+		// wrap near VSYNC); kReadMVSyncHigh ($89) = SerialVCnt/2 (0..$61,
+		// $5C at start of VBlank = NTSC line 224); kReadMVSync ($88) =
+		// V-blank flag.
+		if (offset == 0x88 || offset == 0x89 || offset == 0x9C) {
+			// Cycle-derived (see frame_pos above): continuous single-step
+			// ticks, calibrated so MVSyncHigh = $5C at the start of
+			// VBlank (line 224).
+			uint32_t svc = (uint32_t)((uint64_t)frame_pos * 195 / mclk_frame + 18) % 195;
+			if (offset == 0x9C) {
+				return (uint8_t)svc;
+			}
+			if (offset == 0x89) {
+				return (uint8_t)(svc >> 1);
+			}
+			return (frame_pos / 3420 >= 224) ? 1 : 0;
+		}
 		if (offset < XBAND_REGS) {
 			dprintf("Regsister read: %X\n", address);
 			return x->regs[offset];
-		} else {
-			printf("Unhandled register read from address %X\n", address);
-			return 0x5D;
 		}
-	} else {
-		if (address == 0x3BFE01) {
-			return x->kill;
-		} else if (address == 0x3BFE03) {
-			return x->control;
-		} else {
-			printf("Unhandled register read from address %X\n", address);
-			return 0x5D;
-		}
+		printf("Unhandled register read from address %X\n", address);
+		return 0x5D;
 	}
+
+	// KILL / CONTROL.
+	if (address == 0x3BFE00 || address == 0x3BFE01) return x->kill;
+	if (address == 0x3BFE02 || address == 0x3BFE03) return x->control;
+	printf("Unhandled register read from address %X\n", address);
+	return 0x5D;
 }
 
 static uint16_t xband_reg_read_w(uint32_t address, void *context)
@@ -302,6 +1365,379 @@ static uint16_t xband_reg_read_w(uint32_t address, void *context)
 	uint16_t value = xband_reg_read_b(address | 1, context);
 	value |= gen->header.get_open_bus_value(&gen->header) & 0xFF00;
 	return value;
+}
+
+/* Dump full FRED state to stderr. Called from m68k_out_of_bounds_execution
+ * just before fatal_error so the next "execute at unmapped address" crash
+ * leaves a complete diagnostic in the log: which control bits were set,
+ * what the safe-RAM/safe-ROM ranges were, which patch vectors were active.
+ *
+ * Reads `current_system` (the global system_header pointer), so it works
+ * even though the JIT-emitted call site has no context arg. No-op when
+ * the active mapper isn't XBAND. */
+void xband_dump_state(uint32_t fault_addr)
+{
+	extern system_header *current_system;
+	if (!current_system) return;
+	genesis_context *gen = (genesis_context *)current_system;
+	if (!gen->extra) return;
+	xband *x = gen->extra;
+	char ctl[64], krm[5][16];
+	fred_decode_ctl(x->control, ctl, sizeof ctl);
+
+	uint16_t sram_base = ((uint16_t)x->regs[0x61] << 8) | x->regs[0x60];
+	uint16_t sram_bnd  = ((uint16_t)x->regs[0x65] << 8) | x->regs[0x64];
+	uint8_t  srom_base = x->regs[0x74];
+	uint8_t  srom_bnd  = x->regs[0x70];
+	uint16_t vtable16  = ((uint16_t)x->regs[0x69] << 8) | x->regs[0x68];
+	uint16_t enbl      = x->regs[0x6C] | ((uint16_t)(x->regs[0x6D] & 0x07) << 8);
+	uint32_t range_lo  = ((uint32_t)x->regs[0x42] << 16) | ((uint32_t)x->regs[0x41] << 8) | x->regs[0x40];
+	uint32_t trans     = ((uint32_t)x->regs[0x52] << 16) | ((uint32_t)x->regs[0x51] << 8) | x->regs[0x50];
+
+	fprintf(stderr, "\n========== FRED STATE @ FAULT addr=$%06X ==========\n", fault_addr);
+	if (gen->m68k) {
+		m68k_context *m = gen->m68k;
+		fprintf(stderr, "  last_prefetch_addr=$%06X\n", m->last_prefetch_address);
+		fprintf(stderr, "  Dn:");
+		for (int i = 0; i < 8; i++) fprintf(stderr, " D%d=%08X", i, m->dregs[i]);
+		fprintf(stderr, "\n  An:");
+		for (int i = 0; i < 8; i++) fprintf(stderr, " A%d=%08X", i, m->aregs[i]);
+		fprintf(stderr, "\n");
+		uint32_t pc = m->last_prefetch_address;
+		fprintf(stderr, "  code @ pc-16..pc+14:");
+		int low_to_cart = ((x->control & 0x10) || (x->kill & BIT_HERE_ASSERT)) && x->game_cart;
+		int zero_page_en = (x->regs[KENBLH_OFF] & 0x80) != 0;
+		for (int off = -16; off <= 14; off += 2) {
+			uint32_t a = (pc + off) & 0xFFFFFF;
+			uint16_t w = 0;
+			if (a >= 0xE00000)         w = ((uint16_t *)gen->work_ram)[(a & 0xFFFF) >> 1];
+			else if (a < 0x100 && zero_page_en) w = ((uint16_t *)gen->save_storage)[a >> 1];
+			else if (a < 0x10000 && low_to_cart) w = x->game_cart[(a & x->game_cart_mask) >> 1];
+			else if (a < 0x10000)      w = ((uint16_t *)gen->save_storage)[a >> 1];
+			else if (a >= 0x3C0000 && a < 0x400000) w = ((uint16_t *)gen->save_storage)[(a & 0xFFFF) >> 1];
+			else if (a >= 0x300000 && a < 0x380000) w = x->safe_rom ? x->safe_rom[(a - 0x300000) >> 1] : 0;
+			else if (a < 0x400000 && low_to_cart) w = x->game_cart[(a & x->game_cart_mask) >> 1];
+			else if (a < 0x400000)     w = x->cart_space[a >> 1];
+			fprintf(stderr, " %04X", w);
+		}
+		fprintf(stderr, "\n");
+	}
+	fprintf(stderr, "  control = %s\n", ctl);
+	fprintf(stderr, "  kill    = $%02X (HereAssert=%d DecExcept=%d Force=%d)\n",
+	        x->kill,
+	        (x->kill & 0x01) ? 1 : 0,
+	        (x->kill & 0x04) ? 1 : 0,
+	        (x->kill & 0x08) ? 1 : 0);
+	fprintf(stderr, "  saw_xband_os = %d  game_cart = %p\n", x->saw_xband_os, (void*)x->game_cart);
+	fprintf(stderr, "  kSafeRamBase = $%04X   kSafeRamBnd = $%04X\n", sram_base, sram_bnd);
+	fprintf(stderr, "  kSafeRomBase = $%02X     kSafeRomBnd = $%02X\n", srom_base, srom_bnd);
+	fprintf(stderr, "  kRange L/M/H = $%02X/$%02X/$%02X (= $%06X)\n",
+	        x->regs[0x40], x->regs[0x41], x->regs[0x42], range_lo);
+	fprintf(stderr, "  kTrB  L/M/H  = $%02X/$%02X/$%02X (= $%06X)\n",
+	        x->regs[0x50], x->regs[0x52], x->regs[0x51], trans);
+	fprintf(stderr, "  kVTable L/H  = $%02X/$%02X (= $%04X, work_ram word base=$%05X)\n",
+	        x->regs[0x68], x->regs[0x69], vtable16, ((uint32_t)vtable16 << 4) & 0x7FFF);
+	fprintf(stderr, "  kEnblL/H     = $%02X/$%02X (vec_en = $%03X)\n",
+	        x->regs[0x6C], x->regs[0x6D] & 0x07, enbl);
+	if (enbl) {
+		fprintf(stderr, "  active patch vectors:\n");
+		for (int v = 0; v < 11; v++) {
+			if (!(enbl & (1 << v))) continue;
+			uint32_t a = ((uint32_t)x->regs[v*4+0] << 1)
+			           | ((uint32_t)x->regs[v*4+1] << 9)
+			           | ((uint32_t)(x->regs[v*4+2] & 0x7F) << 17);
+			fprintf(stderr, "    V%-2d -> $%06X (regs %02X.%02X.%02X)\n", v, a,
+			        x->regs[v*4+0], x->regs[v*4+1], x->regs[v*4+2]);
+		}
+	}
+	// Dump the 11 TRAP-replacement words at vtable in save_storage (the
+	// real source — verified 2026-05-03; FRED hardware reads vtable from
+	// XBAND-SRAM, not Genesis work_ram).
+	uint32_t vt_word_idx = ((uint32_t)vtable16 << 4) & 0x7FFF;
+	uint16_t *ss = (uint16_t *)gen->save_storage;
+	fprintf(stderr, "  vtable trap words in save_storage[%05X..]:\n   ", vt_word_idx);
+	for (int v = 0; v < 11; v++) {
+		fprintf(stderr, " %04X", ss[(vt_word_idx + v) & 0x7FFF]);
+	}
+	fputc('\n', stderr);
+	(void)krm;  // avoid unused-warning if logger evolves
+	fprintf(stderr, "===================================================\n\n");
+	fflush(stderr);
+}
+
+int xband_arm_recover(void)
+{
+	xband_recover_armed = 1;
+	return 0;  // setjmp/longjmp removed — kept for API compat with genesis.c
+}
+
+void xband_disarm_recover(void)
+{
+	xband_recover_armed = 0;
+}
+
+/* Called from translate_out_of_bounds's JIT-emitted code. If we can recover
+ * (xband is active and fault is the deliberate underflow), modify m68k state
+ * (PC, regs, etc.) and return a NATIVE code pointer (host address in JIT arena)
+ * to resume execution at. Otherwise return NULL — JIT falls through to
+ * fatal_error. */
+void *xband_try_recover_native(uint32_t fault_addr)
+{
+	extern system_header *current_system;
+	extern code_ptr get_native_address_trans(m68k_context *context, uint32_t address);
+	if (!xband_recover_armed) return NULL;
+	if (!current_system) return NULL;
+	// ZERO-PAGE EXECUTION ($0..$1FF) — the magicAddr trick. mapgame /
+	// returnToOS / goaway all end in `jmp magicAddr.w` (magicAddr = $FE,
+	// containing an RTE the patch wrote there). On real FRED the zero-page
+	// fetch (a) commits the pending soft kill/ctl registers and (b) the
+	// RTE pops SR+PC and lands in the NEW mapping — an atomic map flip.
+	// Our $0..$200 chunk is function-only (no MMAP_CODE), so the fetch
+	// arrives here as out-of-bounds execution. We commit the soft regs,
+	// then redirect to the $3C0000 alias of the same save_storage bytes
+	// (chunk[7], MMAP_CODE) — the core's real RTE executes there and the
+	// post-RTE jump translates against the already-flipped mapping.
+	{
+		genesis_context *zgen = (genesis_context *)current_system;
+		uint32_t zaddr = fault_addr & 0xFFFFFF;
+		if (zgen->extra && zgen->m68k && zaddr < 0x200) {
+			// The XBAND-OS dispatcher lives at $40 in the zero page — this
+			// hook fires on EVERY dispatched OS call, so logging must be
+			// throttled hard (first few, then silence).
+			xband *zx = zgen->extra;
+			static int zp_log_count = 0;
+			if (zp_log_count < 5) {
+				zp_log_count++;
+				fprintf(stderr, "[xband-zpexec] execute at $%06X → redirect to $%06X"
+					"  (from pc=$%06X)\n",
+					zaddr, 0x3C0000 | zaddr,
+					zgen->m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+			// Execution at the configured transAddr (`jmp magicAddr.w`):
+			// commit staged registers + transfer the HereAssert request
+			// into the HERE latch, THEN run the RTE from the $3C0000
+			// alias — the pop lands in the freshly flipped map.
+			uint32_t ztrans = ((uint32_t)zx->regs[0x38] << 1) |
+			                  ((uint32_t)zx->regs[0x39] << 9) |
+			                  ((uint32_t)(zx->regs[0x3A] & 0x7F) << 17);
+			if (!ztrans) {
+				ztrans = 0xFE; // canonical magicAddr when registers unset
+			}
+			if ((zaddr & ~1u) == (ztrans & ~1u)) {
+				xband_trans_addr_hit(zgen, "transAddr execute (jmp magicAddr)");
+			}
+			zgen->m68k->last_prefetch_address = 0x3C0000 | zaddr;
+			return get_native_address_trans(zgen->m68k, 0x3C0000 | zaddr);
+		}
+	}
+	// Limit recovery iterations — if the patch's universal handler at $0DBC
+	// RTE's back to the fault address (because it doesn't ADDQ #$8, A7
+	// to skip the 8 extra bytes of the 68000 short-form bus-error frame),
+	// we'd loop infinitely. Log iteration counter so we can see what's
+	// happening.
+	static int recover_count = 0;
+	static uint32_t last_recover_cycle = 0;
+	{
+		uint32_t cyc = ((genesis_context*)current_system)->m68k
+			? ((genesis_context*)current_system)->m68k->current_cycle : 0;
+		// Reset counter if the game made real progress between recoveries
+		// (>100k cycles ≈ 1.4 ms of m68k time). The recover_count limit is
+		// a sanity guard against infinite-loop, not a global "we tried 3
+		// times" — each independent fault should get its own budget.
+		if (last_recover_cycle != 0 && cyc - last_recover_cycle > 100000) {
+			recover_count = 0;
+		}
+		last_recover_cycle = cyc;
+	}
+	recover_count++;
+	fprintf(stderr, "[xband-recover] iter #%d  fault=$%08X  A7=$%08X\n",
+		recover_count, fault_addr,
+		((genesis_context*)current_system)->m68k ?
+			((genesis_context*)current_system)->m68k->aregs[7] : 0);
+	if (recover_count >= 6) {
+		fprintf(stderr, "[xband-recover] giving up after %d consecutive iterations\n",
+			recover_count);
+		fflush(stderr);
+		return NULL;  // fall through to fatal_error
+	}
+	genesis_context *gen = (genesis_context *)current_system;
+	if (!gen->extra || !gen->m68k) return NULL;
+	xband *x = gen->extra;
+	if (!(x->kill & BIT_HERE_ASSERT)) return NULL;
+	// Only recover for deliberate-fault addresses — anything with high byte
+	// $FF or in the VDP region $C00000-$DFFFFF (after 24-bit truncation).
+	uint32_t addr24 = fault_addr & 0xFFFFFF;
+	if (!(fault_addr & 0xFF000000) && (addr24 < 0xC00000 || addr24 >= 0xE00000)) {
+		return NULL;
+	}
+
+	m68k_context *m = gen->m68k;
+
+	// BUS-ERROR EMULATION (proper, replacing the previous "hybrid" hack).
+	// The MK2 patch's LEA-SUBA-RTE trick produces JMP target $FFC40D1C
+	// (= $C40D1C after 24-bit truncation), an unmapped VDP-region address.
+	// On real hardware the 68k would generate a Bus Error (vec 2), push a
+	// 14-byte short-form frame onto the supervisor stack, and jump to the
+	// pointer at $08 — which the patch has installed as $0DBC, the
+	// "universal handler" in save_storage. With our new zero_page_enable
+	// routing, $0DBC reads from save_storage and executes the patch's
+	// handler natively.
+	//
+	// 68000 bus-error short frame (14 bytes, pushed top-to-bottom):
+	//   offset  0: function-code/access-type word
+	//   offset  2: access address (32-bit, byte-aligned)
+	//   offset  6: instruction register (last decoded opcode)
+	//   offset  8: status register at fault
+	//   offset 10: program counter at fault (32-bit)
+	uint8_t *ss_bytes = gen->save_storage;
+	uint32_t pc_at_fault = m->last_prefetch_address;
+
+	// Read bus-error vector ($08) from save_storage (zero_page_enable path).
+	uint32_t bus_err_vec = ((uint32_t)ss_bytes[(0x08 ^ 1)] << 24)
+	                     | ((uint32_t)ss_bytes[(0x09 ^ 1)] << 16)
+	                     | ((uint32_t)ss_bytes[(0x0A ^ 1)] << 8)
+	                     |  (uint32_t)ss_bytes[(0x0B ^ 1)];
+	bus_err_vec &= 0xFFFFFF;
+	if (bus_err_vec == 0 || bus_err_vec == 0xFFFFFF) {
+		fprintf(stderr, "[xband-recover] bus-error vector at $08 is bogus: $%08X — falling through to fatal\n",
+			bus_err_vec);
+		return NULL;
+	}
+
+	// Push 6-byte SHORT exception frame onto supervisor stack (A7 -= 6).
+	// miscException at $0DBC pops exactly 6 bytes (SR.w + PC.l), then jumps
+	// to reportError. If we push a 14-byte bus-error frame, miscException
+	// pops only the first 6 bytes (function_code as SR, fault_addr as PC),
+	// leaving 8 bytes of garbage on the stack — that garbage corrupts the
+	// subsequent RTE in returnToOS or any later RTS, leading to infinite
+	// loops.
+	//
+	// The 6-byte short frame is what 68000 generates for non-bus/non-addr-
+	// error exceptions (illegal instruction, A-line, F-line, etc.). Since
+	// miscException is designed for those, we lie about the exception type
+	// and synthesize a short frame.
+	// HYBRID recovery (restored): short-circuit the bus-error trick by
+	// jumping directly to (fault_addr + $3C0000) & $FFFFFF — value the
+	// LEA-SUBA WOULD have produced if PC stayed in save_storage. Proper
+	// bus-error frame emulation triggers an infinite loop because the
+	// patch's miscException handler is a fatal-error reporter that always
+	// reaches returnToOS/hereReturn no matter what frame we push.
+	//
+	// With this hybrid, MK2 reaches its natural "Play again?" prompt
+	// instead of BlastEm crashing. That gives us a stable platform to
+	// debug WHY MK2 reaches that prompt — most likely because
+	// OSGTSession_EstablishSynch fails (D0≠0 → errorRecover →
+	// kGameTimeoutError → reportError → returnToOS → hereReturn).
+	uint8_t *work_ram = (uint8_t *)gen->work_ram;
+	(void)work_ram; (void)bus_err_vec; (void)pc_at_fault;
+
+	// First-iteration deep dump: handler at $0DBC, work_ram at $FF0CC4
+	// (target of LEA $FFFF0CC4.L observed in stock MK2 code at $0D1C),
+	// and 128 B of game_cart at $0D1C (full JIT block we're crashing from).
+	if (recover_count == 1) {
+		fprintf(stderr, "[xband-recover] save_storage[$%04X..$%04X] (handler):\n",
+			bus_err_vec & 0xFFFF, (bus_err_vec & 0xFFFF) + 0x7F);
+		for (uint32_t off = 0; off < 0x80; off += 16) {
+			uint32_t base = bus_err_vec + off;
+			fprintf(stderr, "  $%06X:", base);
+			for (int b = 0; b < 16; b++) {
+				fprintf(stderr, " %02X", ss_bytes[(base + b) ^ 1]);
+			}
+			fprintf(stderr, "\n");
+		}
+		// work_ram dump at $FF0CC4 ($0CC4 in work_ram, 256 bytes).
+		fprintf(stderr, "[xband-recover] work_ram[$0CC4..$0DC3] (LEA target):\n");
+		for (uint32_t off = 0; off < 0x100; off += 16) {
+			uint32_t base = 0x0CC4 + off;
+			fprintf(stderr, "  $FF%04X:", base);
+			for (int b = 0; b < 16; b++) {
+				uint32_t a = (base + b) & 0xFFFF;
+				fprintf(stderr, " %02X", work_ram[a ^ 1]);
+			}
+			fprintf(stderr, "\n");
+		}
+		// game_cart dump at $0D1C (512 bytes) — extended to find where the
+		// JIT block ENDS (terminating JMP/BRA/RTS that produces $FFC40D1C).
+		if (x->game_cart && (x->kill & BIT_HERE_ASSERT)) {
+			fprintf(stderr, "[xband-recover] game_cart[$0D1C..$0F1B] (JIT block, 512 B):\n");
+			uint8_t *gc = (uint8_t *)x->game_cart;
+			for (uint32_t off = 0; off < 0x200; off += 16) {
+				uint32_t base = 0x0D1C + off;
+				fprintf(stderr, "  $%06X:", base);
+				for (int b = 0; b < 16; b++) {
+					uint32_t a = (base + b) & x->game_cart_mask;
+					fprintf(stderr, " %02X", gc[a ^ 1]);
+				}
+				fprintf(stderr, "\n");
+			}
+			// Where was the JMP-fault actually emitted from? Dump 64 bytes
+			// around pc_at_fault to see the LEA-SUBA-JMP triple.
+			if (pc_at_fault >= 0x10 && pc_at_fault + 0x40 <= x->game_cart_size) {
+				uint32_t base = pc_at_fault & ~0xFu;
+				fprintf(stderr, "[xband-recover] game_cart[$%06X..$%06X] (around pc_at_fault=$%06X):\n",
+					base - 0x20, base + 0x40, pc_at_fault);
+				for (int off = -0x20; off < 0x40; off += 16) {
+					int64_t addr = (int64_t)base + off;
+					if (addr < 0) continue;
+					fprintf(stderr, "  $%06X:", (uint32_t)addr);
+					for (int b = 0; b < 16; b++) {
+						uint32_t a = ((uint32_t)addr + b) & x->game_cart_mask;
+						fprintf(stderr, " %02X", gc[a ^ 1]);
+					}
+					fprintf(stderr, "\n");
+				}
+			}
+		}
+		// Save_storage dump near $0D1C — same low offset as the fault, but
+		// in save_storage (the patch area). Hybrid recovery jumps to
+		// game_cart[$0D1C], but the patch might intend save_storage[$0D1C]
+		// or some related offset. Dump 256 B for context.
+		fprintf(stderr, "[xband-recover] save_storage[$0CC0..$0DBB] (pre-handler region):\n");
+		for (uint32_t off = 0; off < 0x100; off += 16) {
+			uint32_t base = 0x0CC0 + off;
+			fprintf(stderr, "  $%06X:", base);
+			for (int b = 0; b < 16; b++) {
+				fprintf(stderr, " %02X", ss_bytes[(base + b) ^ 1]);
+			}
+			fprintf(stderr, "\n");
+		}
+	}
+
+	uint32_t intended_pc = (fault_addr + 0x3C0000) & 0xFFFFFF;
+	m->last_prefetch_address = intended_pc;
+
+	// Reset JIT-relevant state to safe values so re-entry's load_context
+	// gives a clean cycle window. Avoids the JIT's per-instruction cycle
+	// check from immediately tripping into cycle_limit_int handler.
+	uint32_t cyc_before = m->current_cycle;
+	uint32_t tgt_before = m->target_cycle;
+	m->target_cycle = m->current_cycle + 10000;  // give the patch some headroom
+	m->trace_pending = 0;
+	m->should_return = 0;
+	m->int_pending = 0;
+
+	fprintf(stderr,
+		"[xband-recover] vec-dispatch: fault=$%08X pc_at_fault=$%06X new_pc=$%06X\n"
+		"  cycles=%u (was target=%u → set to %u), trace=0 should_return=0\n",
+		fault_addr, pc_at_fault, intended_pc,
+		cyc_before, tgt_before, m->target_cycle);
+	// Also dump save_storage at $CC and $F0 at recovery moment.
+	{
+		uint16_t *ss16 = (uint16_t *)gen->save_storage;
+		uint32_t at_cc = ((uint32_t)ss16[0xCC/2] << 16) | ss16[0xCE/2];
+		uint32_t at_f0 = ((uint32_t)ss16[0xF0/2] << 16) | ss16[0xF2/2];
+		fprintf(stderr, "[xband-recover] save_storage[$CC]=$%08X save_storage[$F0]=$%08X → A0_after_JSR = $%08X\n",
+			at_cc, at_f0, (at_cc + at_f0) & 0xFFFFFF);
+	}
+	fflush(stderr);
+
+	// Translate the new PC to a native code pointer. JIT will load_context
+	// and jmp_r to this address.
+	void *native = get_native_address_trans(m, intended_pc);
+	fprintf(stderr, "[xband-recover] native_addr for $%06X = %p\n", intended_pc, native);
+	fflush(stderr);
+	return native;
 }
 
 void xband_serialize(genesis_context *gen, serialize_buffer *buf)
@@ -325,6 +1761,12 @@ void xband_deserialize(deserialize_buffer *buf, genesis_context *gen)
 
 rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, void *lock_on, uint32_t lock_on_size, memmap_chunk const *base_map, uint32_t base_chunks)
 {
+	// Force stdout line-buffered + stderr unbuffered so log redirection captures
+	// every printf in real time. With -mconsole + cmd-redirect both default to
+	// block-buffered, which means crashes drop the last 4 KB of diagnostics.
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+
 	rom_info info;
 	if (lock_on && lock_on_size) {
 		rom_info lock_on_info = configure_rom(rom_db, lock_on, lock_on_size, NULL, 0, base_map, base_chunks);
@@ -347,30 +1789,95 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.rom_size = rom_size;
 	info.is_save_lock_on = 0;
 	xband *x = calloc(sizeof(xband), 1);
+	x->here_latch = 1;  // DEFAULT pin: FRED active at power-on (boot ROM mapped)
+	// safe-RAM and safe-ROM both backed by separate buffers for now. We
+	// haven't pinned down the right FRED alias yet — empirically
+	// save_storage doesn't have the patch code at offset $8B8 (mapgame's
+	// destination). The diagnostic dump in update_control() will tell us
+	// what these buffers look like at the moment mapgame fires.
+	x->safe_ram = calloc(0x10000, 1);
+	x->safe_rom = calloc(0x80000, 1);
+
+	// UART/TCP bridge for the daemon. Port comes from (in priority order):
+	//   1. env var XBAND_TCP_PORT  (lets you start multiple BlastEm instances)
+	//   2. blastem config system\xband_tcp_port
+	//   3. default 5800
+	// Set to "off" or 0 to disable the bridge entirely.
+	int xband_port = 5800;
+	char *port_str = getenv("XBAND_TCP_PORT");
+	if (!port_str) {
+		port_str = tern_find_path(config, "system\0xband_tcp_port\0", TVAL_PTR).ptrval;
+	}
+	if (port_str) {
+		if (!strcmp(port_str, "off") || !strcmp(port_str, "0")) {
+			xband_port = -1;
+		} else {
+			xband_port = atoi(port_str);
+			if (xband_port <= 0 || xband_port > 65535) xband_port = 5800;
+		}
+	}
+	if (xband_uart_open(&x->uart, xband_port) != 0) {
+		fprintf(stderr, "[xband] WARNING: UART TCP bridge failed to start; "
+		        "register-level access still works but no daemon link\n");
+	}
+
+	// Per-frame phase-lock channel with the peer BlastEm. No-op unless
+	// XBAND_SYNC_LISTEN / XBAND_SYNC_DIAL are set.
+	xband_sync_init();
+
 	rom_size = nearest_pow2(rom_size);
 	for (int i = 0; (i + rom_size) <= sizeof(x->cart_space) / 2; i += rom_size)
 	{
 		memcpy(x->cart_space + i/2, rom, rom_size);
 	}
+	// Lock-on cart = the game ROM that plugs into the XBAND cart's pass-through
+	// slot. We store it in a separate power-of-two-sized buffer; xband_read_*
+	// returns its bytes when BIT_ROM_HI is set so FredSerial can read the
+	// cart header at $180+ (gameID, name) and the 68k can fetch and execute
+	// game code once the firmware hands off via msEndOfStream.
 	if (lock_on && lock_on_size >= 0x200) {
-		memcpy(x->cart_space + 0x80, ((uint16_t *)lock_on) + 0x80, 0x100);
+		uint32_t gs = nearest_pow2(lock_on_size);
+		if (gs < lock_on_size) gs = lock_on_size;
+		x->game_cart = malloc(gs);
+		if (x->game_cart) {
+			memcpy(x->game_cart, lock_on, lock_on_size);
+			if (gs > lock_on_size) {
+				memset((uint8_t *)x->game_cart + lock_on_size, 0xFF, gs - lock_on_size);
+			}
+			x->game_cart_size = gs;
+			x->game_cart_mask = gs - 1;
+			byteswap_rom(gs, x->game_cart);
+			fprintf(stderr, "[xband] game cart loaded: %u bytes (pow2 %u)\n",
+			        lock_on_size, gs);
+		}
 	}
+
 	//observed power on values
 	memset(x->regs, 0, sizeof(x->regs));
 	x->regs[0x7C] = 0;
 	x->regs[0x7D] = 0x80;
 	x->regs[0xB4] = 0x7F;
 	x->regs[UNKNOWN_REG2] = 8;
-	
+
 	byteswap_rom(0x400000, x->cart_space);
 	
 	info.mapper_type = MAPPER_XBAND;
-	info.map_chunks = base_chunks + 5;
+	info.map_chunks = base_chunks + 10;
 	info.map = calloc(sizeof(memmap_chunk), info.map_chunks);
-	info.map[0].mask = 0xFFFFFF;
-	info.map[0].aux_mask = 0xFFFFFF;
-	info.map[0].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL|MMAP_AUX_BUFF;
-	info.map[0].start = 0;
+	// chunk[0] covers $200..$10000 — the zero page + FRED soft registers
+	// ($0..$1FF) live in the dedicated function-only chunk[9] (appended
+	// after chunk[8] so this array slot keeps holding the xband struct
+	// pointer for get_xband). mask=$FFFF (not the address mask!) keeps
+	// chunk_size at $10000 so the meta_off accounting for BlastEm's
+	// ram_inst_sizes/ram_code_flags arrays stays 1024-aligned — a $200
+	// start with the full address mask shifted every later CODE chunk's
+	// metadata offset and corrupted the retranslation bookkeeping.
+	// No MMAP_AUX_BUFF: mem_pointers[0] is never NULL (boot=cart_space,
+	// OS=save_storage, game-time=game_cart).
+	info.map[0].mask = 0xFFFF;
+	info.map[0].aux_mask = 0xFFFF;
+	info.map[0].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
+	info.map[0].start = 0x200;
 	info.map[0].end = 0x10000;
 	info.map[0].ptr_index = 0;
 	info.map[0].buffer = x->cart_space;
@@ -400,27 +1907,108 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.map[2].write_8 = xband_write_hi_b;
 	info.map[2].read_16 = xband_read_hi_w;
 	info.map[2].read_8 = xband_read_hi_b;
+	// Mid-cart range, lower half (below safe-ROM). Stays function-based —
+	// no backing storage needed for most of it on real hardware either.
 	info.map[3].mask = 0xFFFFFF;
 	info.map[3].aux_mask = 0xFFFFFF;
 	info.map[3].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
 	info.map[3].start = 0x210000;
-	info.map[3].end = 0x3BC000;
+	info.map[3].end = 0x300000;
 	info.map[3].ptr_index = 3;
 	info.map[3].buffer = NULL;
 	info.map[3].write_16 = xband_write_w;
 	info.map[3].write_8 = xband_write_b;
 	info.map[3].read_16 = xband_read_w;
 	info.map[3].read_8 = xband_read_b;
-	info.map[4].mask = 0xFFFFFF;
-	info.map[4].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
-	info.map[4].start = 0x3BC000;
-	info.map[4].end = 0x3C0000;
-	info.map[4].ptr_index = 4;
-	info.map[4].write_16 = xband_reg_write_w;
-	info.map[4].write_8 = xband_reg_write_b;
-	info.map[4].read_16 = xband_reg_read_w;
-	info.map[4].read_8 = xband_reg_read_b;
-	memcpy(info.map + 5, base_map, base_chunks * sizeof(memmap_chunk));
-	
+	// FRED safe-ROM at $300000-$380000 — 512 KB always live, JIT-executable.
+	// Patch installer writes the patch's ROM-resident code body here during
+	// .smsg processing. mapgame() ultimately bsr's INTO this region. Without
+	// a real backing buffer here the writes were silently dropped (the
+	// xband_write_b path discards $200000+ writes when kRomHi=1, which is
+	// the install-time state). Direct-buffer access mirrors work_ram pattern.
+	// L5 hypothesis: safe-ROM is just an alias of XBAND boot ROM in real
+	// hardware (both are 512 KB; FRED maps xband_rom into the $300000-
+	// $380000 window when kEnSafeRom is set). Patch installer doesn't
+	// write to safe-ROM — it just routes JSRs there to call into XBAND
+	// firmware routines. Backing chunk[4] with cart_space (= XBAND ROM
+	// mirror) instead of an empty calloc'd buffer fixes JSR(A0) → $305C28
+	// finding real code.
+	info.map[4].mask = 0x7FFFF;
+	info.map[4].flags = MMAP_READ|MMAP_CODE;  // No WRITE — XBAND ROM is read-only
+	info.map[4].start = 0x300000;
+	info.map[4].end = 0x380000;
+	info.map[4].buffer = x->cart_space;  // was x->safe_rom (empty calloc)
+	// Mid-cart range, upper half (above safe-ROM, below FRED registers).
+	// Same ptr_index as chunk[3] — both halves share mem_pointers[3]
+	// computed in xband_recompute_mempointers().
+	info.map[5].mask = 0xFFFFFF;
+	info.map[5].aux_mask = 0xFFFFFF;
+	info.map[5].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
+	info.map[5].start = 0x380000;
+	info.map[5].end = 0x3BC000;
+	info.map[5].ptr_index = 3;
+	info.map[5].buffer = NULL;
+	info.map[5].write_16 = xband_write_w;
+	info.map[5].write_8 = xband_write_b;
+	info.map[5].read_16 = xband_read_w;
+	info.map[5].read_8 = xband_read_b;
+	info.map[6].mask = 0xFFFFFF;
+	info.map[6].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
+	info.map[6].start = 0x3BC000;
+	info.map[6].end = 0x3C0000;
+	info.map[6].ptr_index = 4;
+	info.map[6].write_16 = xband_reg_write_w;
+	info.map[6].write_8 = xband_reg_write_b;
+	info.map[6].read_16 = xband_reg_read_w;
+	info.map[6].read_8 = xband_reg_read_b;
+	// FRED safe-RAM at $3C0000-$3FFFFF — alias of XBAND-SRAM (save_storage).
+	// 64 KB mirrored 4× via mask=$FFFF on a 256 KB range. Reducing to a
+	// non-mirrored 64 KB regressed (mapgame stopped firing — firmware
+	// touches the mirror region during install). CONFIRMED by snapshot
+	// dump: save_storage holds real patch code at offset $8B8 when
+	// mapgame() flips ctl into kEnFixedInternal.
+	info.map[7].mask = 0xFFFF;
+	info.map[7].flags = MMAP_READ|MMAP_WRITE|MMAP_CODE;
+	info.map[7].start = 0x3C0000;
+	info.map[7].end = 0x400000;
+	info.map[7].buffer = info.save_buffer;
+	// Chunk[8]: VDP-region patch-engine intercept ($C00000-$E00000).
+	// Inserted BEFORE the base_map's VDP chunk so patch_engine matches
+	// FIRST. Falls through to vdp_port_read for non-matching addresses.
+	// MK2 patch vectors V0..V10 live at $C0349C..$C2AFDA — reads to
+	// those addresses must return the configured TRAP word so the
+	// multiplayer-sync hooks fire.
+	// flags=0 like base_map's VDP chunk: forces JIT into function-call path
+	// for BOTH reads and writes. MMAP_READ/MMAP_WRITE here would put the JIT
+	// onto the direct-buffer path with our NULL buffer → segfault. Writes go
+	// straight to vdp_port_write (no patch_engine intercept needed on writes).
+	info.map[8].mask = 0xFFFFFF;  // full 24-bit addr — patch_engine needs high bits
+	info.map[8].flags = 0;
+	info.map[8].start = 0xC00000;
+	info.map[8].end = 0xE00000;
+	info.map[8].read_16 = xband_read_vdp_w;
+	info.map[8].read_8 = xband_read_vdp_b;
+	info.map[8].write_16 = (write_16_fun)vdp_port_write;
+	info.map[8].write_8 = (write_8_fun)vdp_port_write_b;
+	// Chunk[9]: zero page + FRED soft registers ($0..$1FF), pure function
+	// path — every data access runs through xband_read_w/xband_write_w
+	// (soft-register commit trigger + zero-page routing, ALWAYS armed).
+	// No MMAP_CODE: (a) it doesn't participate in the CODE-chunk meta_off
+	// accounting, (b) execution here (the patches' `jmp magicAddr.w` RTE
+	// trick) raises out-of-bounds → xband_try_recover_native commits the
+	// soft registers and redirects to the $3C0000 alias. buffer is only
+	// consumed by get_native_pointer (returns NULL anyway without
+	// MMAP_READ — m68k_reset falls back to read_word).
+	info.map[9].mask = 0xFFFFFF;
+	info.map[9].flags = 0;
+	info.map[9].start = 0;
+	info.map[9].end = 0x200;
+	info.map[9].read_16 = xband_read_w;
+	info.map[9].read_8 = xband_read_b;
+	info.map[9].write_16 = xband_write_w;
+	info.map[9].write_8 = xband_write_b;
+	memcpy(info.map + 10, base_map, base_chunks * sizeof(memmap_chunk));
+
 	return info;
 }
+

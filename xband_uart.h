@@ -1,0 +1,81 @@
+/*
+ * xband_uart.h — Rockwell-style UART emulation for FRED, with TCP bridge.
+ *
+ * The XBAND firmware (FredSerial variant) talks to the Rockwell V.24 UART
+ * registers at FRED offsets (relative to $3BC000):
+ *
+ *   $118 kMStatus1      (write — control: parity, stop, modem-enable, reset)
+ *   $120 kTxBuff        (write — push one byte into TX FIFO)
+ *   $128 kRxBuff        (read  — pop one byte from RX FIFO)
+ *   $130 kReadMStatus2  (read  — rxReady, frameErr, parityErr)
+ *   $140 kReadMStatus1  (read  — txEmpty, txFull, rxBreak, overRun)
+ *   $148 kGuard         (write — guard-time register, ignored here)
+ *   $150 kBCnt          (write — baud-rate divisor lo, +2 = hi; ignored)
+ *   $158 kMStatus2      (write — extra control)
+ *
+ * Bit timing is irrelevant in emulation — we deliver bytes as soon as they
+ * are read. FifoStream is the in-memory queue between FRED and the TCP-bridge
+ * thread. The bridge listens on a configurable TCP port; the daemon (or any
+ * tool) connects and exchanges raw byte streams.
+ */
+
+#ifndef XBAND_UART_H_
+#define XBAND_UART_H_
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define XBAND_UART_FIFO_SZ 4096
+
+typedef struct {
+	uint8_t  buf[XBAND_UART_FIFO_SZ];
+	size_t   head, tail;  // tail = next-to-pop, head = next-to-push
+} xb_fifo;
+
+/* TX/RX status flag bits — match FredSerial's expectations on
+ * kReadMStatus1 / kReadMStatus2 (see FredSerialPriv.h):
+ *   kReadMStatus1: [0]=txFull, [1]=txEmpty, [2]=rxBreak, [3]=overRun
+ *   kReadMStatus2: [0]=rxReady, [1]=ltchedFrameErr, [2]=ltchedParityErr
+ */
+#define UART_S1_TX_FULL    0x01
+#define UART_S1_TX_EMPTY   0x02
+#define UART_S1_RX_BREAK   0x04
+#define UART_S1_OVERRUN    0x08
+#define UART_S2_RX_READY   0x01
+
+typedef struct xband_uart {
+	xb_fifo  tx;
+	xb_fifo  rx;
+	uint8_t  overrun;
+	uint8_t  control1;   // last value written to kMStatus1
+	uint8_t  control2;   // last value written to kMStatus2
+	uint16_t baud_div;   // kBCnt — informational only
+	double   tx_busy_until; // monotonic timestamp; status1.txFull=1 while now < this
+
+	// TCP bridge — set up by xband_uart_open(). Single-threaded: the firmware's
+	// register reads/writes drive xband_uart_pump() which accept()s the
+	// daemon client and shuttles bytes between FIFO and socket. Listen socket
+	// is non-blocking. Stored as `intptr_t` because on Windows x64 SOCKET is
+	// a 64-bit UINT_PTR — truncating to plain `int` would corrupt handles.
+	intptr_t listen_fd;
+	intptr_t client_fd;
+	int      tcp_port;
+} xband_uart;
+
+/* Lifecycle. xband_uart_open returns 0 on success.
+ * If tcp_port < 0, the bridge is disabled (registers still emulated, just
+ * never see traffic). */
+int   xband_uart_open(xband_uart *u, int tcp_port);
+void  xband_uart_close(xband_uart *u);
+
+/* Register access (called from xband.c FRED dispatcher). All bytes. */
+void    xband_uart_write_tx(xband_uart *u, uint8_t value);
+uint8_t xband_uart_read_rx (xband_uart *u);
+uint8_t xband_uart_read_status1(xband_uart *u);
+uint8_t xband_uart_read_status2(xband_uart *u);
+void    xband_uart_write_control1(xband_uart *u, uint8_t value);
+void    xband_uart_write_control2(xband_uart *u, uint8_t value);
+void    xband_uart_write_baud_lo(xband_uart *u, uint8_t value);
+void    xband_uart_write_baud_hi(xband_uart *u, uint8_t value);
+
+#endif /* XBAND_UART_H_ */
