@@ -589,6 +589,9 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const c
 		return;
 	}
 	x->here_latch = new_here;
+	// Stale-backlog cap follows the latch (see xband_uart.h rx_drop_cap):
+	// bounded in game-time, unlimited during boot/ServerTalk.
+	x->uart.rx_drop_cap = new_here ? 0 : 28;
 	fprintf(stderr, "[xband-here] latch -> %d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
 		new_here, why, x->kill, x->control,
 		gen->m68k ? gen->m68k->last_prefetch_address : 0);

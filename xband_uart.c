@@ -266,6 +266,25 @@ static void xband_uart_pump(xband_uart *u)
 		uint8_t b;
 		int got = recv(c, (char *)&b, 1, 0);
 		if (got == 1) {
+			// Backlog cap (game-time only, rx_drop_cap > 0): during resync
+			// the peer floods 0xFF at full rate while we are not reading;
+			// on real hardware those bytes are lost (1-byte RX register).
+			// Our unbounded FIFO accumulated hundreds of stale flood bytes
+			// that survived flushserial (the per-frame budget hides them)
+			// and poisoned every subsequent resync (observed: rxFifo=617).
+			// Cap at the firmware's own line assumption (maxLatency 7
+			// frames x 4 bytes = 28), dropping the oldest — and SET THE
+			// OVERRUN FLAG like real hardware: a silent drop in run mode
+			// permanently shifts the rxFifo input sequence by one triple
+			// and the two game states diverge (observed as "games drift
+			// apart"). With the flag the firmware notices, errorRecover's
+			// frameResync re-aligns gameFrames, inputs stay consistent.
+			// The flag is read-to-clear (see read_status1), so it cannot
+			// stick and poison later resyncs.
+			while (u->rx_drop_cap > 0 && fifo_count(&u->rx) >= (size_t)u->rx_drop_cap) {
+				(void)fifo_pop(&u->rx);
+				u->overrun = 1;
+			}
 			fifo_push(&u->rx, b);
 			if (period > 0) {
 				// schedule next push relative to "now or last_due", whichever
@@ -407,7 +426,14 @@ uint8_t xband_uart_read_status1(xband_uart *u)
 	int tx_busy = tx_period > 0 && mono_now() < u->tx_busy_until;
 	if (fifo_full(&u->tx) || tx_busy) s |= UART_S1_TX_FULL;
 	if (fifo_empty(&u->tx) && !tx_busy) s |= UART_S1_TX_EMPTY;
-	if (u->overrun)          s |= UART_S1_OVERRUN;
+	if (u->overrun) {
+		s |= UART_S1_OVERRUN;
+		// Read-to-clear, like the real Rockwell. A sticky overrun is
+		// poison: rxAsync bails with rxOverrunError on EVERY call while
+		// it stays set, so each resync would inherit the error of the
+		// previous flood phase and die at its first read.
+		u->overrun = 0;
+	}
 	if (trace_active()) g_trace.s1_reads++;
 	trace_summary_maybe(u);
 	return s;

@@ -60,6 +60,11 @@ typedef struct xband_uart {
 	intptr_t listen_fd;
 	intptr_t client_fd;
 	int      tcp_port;
+	// Game-time RX backlog cap (0 = unlimited). Set by xband.c on HERE-latch
+	// transitions: 28 while the game runs (real-line overrun semantics so
+	// stale flood bytes cannot pile up past the firmware's maxLatency flush
+	// assumption), 0 during boot/ServerTalk (patch streaming needs bursts).
+	int      rx_drop_cap;
 } xband_uart;
 
 /* Lifecycle. xband_uart_open returns 0 on success.
