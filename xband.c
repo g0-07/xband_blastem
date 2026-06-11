@@ -588,6 +588,29 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const c
 	if (x->here_latch == new_here) {
 		return;
 	}
+	// errorRecover entry (mapos at $3C1A40): dump the MK2 patch's own error
+	// diagnostics. patchVars live in the $3C0000 window backed by
+	// gen->save_storage; base = live a5 (errorRecover runs with a5 -> patch
+	// vars), fallback to the empirical v33 heap offset $38B2. Offsets from
+	// the audited var layout: errorType +$34, syncSkips +$D6, fifoEmpty
+	// +$DA, late +$DE, lostSync +$E2, caughtLate +$E6, gameFrames +$EA,
+	// latencyCount +$F0, isLeader +$F1, gameHoldoff +$F3.
+	if (new_here && gen->m68k && gen->m68k->last_prefetch_address >= 0x3C1A30
+	    && gen->m68k->last_prefetch_address <= 0x3C1A50 && gen->save_storage) {
+		uint32_t a5r  = gen->m68k->aregs[5];
+		uint32_t base = ((a5r & 0xFF0000) == 0x3C0000) ? (a5r & 0xFFFF) : 0x38B2;
+		uint16_t *sr  = (uint16_t *)gen->save_storage;
+		#define PVAR_W(off) sr[(base + (off)) >> 1]
+		#define PVAR_L(off) (((uint32_t)PVAR_W(off) << 16) | PVAR_W((off) + 2))
+		#define PVAR_B(off) (((uint8_t *)gen->save_storage)[(base + (off)) ^ 1])
+		fprintf(stderr, "[xband-err] errorType=$%04X late=%u caughtLate=%u lostSync=%u fifoEmpty=%u syncSkips=%u gameFrames=%u latency=%u leader=%u holdoff=$%02X\n",
+			PVAR_W(0x34), PVAR_L(0xDE), PVAR_L(0xE6), PVAR_L(0xE2),
+			PVAR_L(0xDA), PVAR_L(0xD6), PVAR_L(0xEA), PVAR_B(0xF0),
+			PVAR_B(0xF1), PVAR_B(0xF3));
+		#undef PVAR_W
+		#undef PVAR_L
+		#undef PVAR_B
+	}
 	x->here_latch = new_here;
 	// Stale-backlog cap follows the latch (see xband_uart.h rx_drop_cap):
 	// bounded in game-time, unlimited during boot/ServerTalk.
@@ -1294,10 +1317,30 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 			x->rx_last_vcounter = (uint16_t)frame_no;
 			x->rx_budget = 4;
 		}
+		// Budget gating applies to the daemon path only. In tunnel mode the
+		// lockstep barrier already quantizes arrival to frame boundaries —
+		// at most one peer triple becomes available per frame, the echo
+		// flight-time floor is one barrier by construction, and the budget's
+		// refresh point (tied to the ABSOLUTE cycle-modulo phase, not the
+		// VBL) otherwise hides FIFO bytes from the VBL read and releases
+		// them mid-retry: diagnosed as master catching 2/3 late triples
+		// (lucky refresh phase) while the slave caught none (unlucky phase)
+		// — every run died in 4 TX.
+		uint8_t use_budget = !x->here_latch &&
+			!(x->uart.tunnel_tx && xband_sync_link_up());
+		{
+			static uint8_t last_ub = 0xFF;
+			if (use_budget != last_ub) {
+				last_ub = use_budget;
+				fprintf(stderr, "[xband-gate] use_budget=%d (latch=%d tunnel_tx=%d link=%d)\n",
+					use_budget, x->here_latch, x->uart.tunnel_tx, xband_sync_link_up());
+				fflush(stderr);
+			}
+		}
 		// UART register dispatch: live status + FIFO pop.
 		switch (reg_off) {
 		case FRED_OFF_KRXBUFF:
-			if (!x->here_latch) {
+			if (use_budget) {
 				if (!x->rx_budget) {
 					return 0;
 				}
@@ -1309,7 +1352,7 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 			// Bit 3 = frame-parity toggle (see xband.h frame_parity) —
 			// merged into RX timestamps by the patches' rxAsync.
 			uint8_t s2 = (x->frame_parity ? 0x08 : 0x00);
-			if (!x->here_latch && !x->rx_budget) {
+			if (use_budget && !x->rx_budget) {
 				return s2; // rxReady=0 — budget exhausted this frame
 			}
 			return xband_uart_read_status2(&x->uart) | s2;
