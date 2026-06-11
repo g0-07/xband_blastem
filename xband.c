@@ -902,14 +902,21 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		if ((address & ~1u) == (trans & ~1u)) {
 			xband_trans_addr_hit(gen, "transAddr data access");
 		}
-		// NOTE: NO here-latch flip on exception decode. With bigcart=0
-		// (MK2 is 3 MB — shell.a:842 `comein: rts / goaway: rte`) there
-		// is no ghosting during gameplay at all: the exception vectors
-		// come from the always-active zero-page mirror, game-time patch
-		// handlers live in the always-mapped fixed $3C0000 window, and
-		// the patch VBL chains into the GAME's own VBL at a low address —
-		// which must still read the cart. Flipping the latch here hid
-		// the cart under that chain (illegal instruction → OS reset).
+		// kDecExcept (kill bit 2): ERROR-exception decode pulls the cart
+		// away. The MK2 patch leaves the error vectors (bus/address/
+		// illegal/…, $08-$2C) on the OS's universal handler $DBC — that
+		// address is save_storage code, only reachable in the XBAND map;
+		// setvector explicitly programs kill=$04 for exactly this. Without
+		// the flip a stray error in game-time fetches $DBC from the GAME
+		// ROM (graphics data) and dies in an exception cascade — the
+		// "machine freeze due to write to address $DFFFFE" crash. IRQ
+		// autovectors ($60+) and TRAPs ($80+) are NOT flipped: the patch
+		// VBL/TRAP handlers live in the always-mapped $3C0000 window and
+		// chain into game code at low addresses (validated working).
+		if (address >= 0x08 && address < 0x30 && !x->here_latch &&
+		    (x->kill & 0x04) && x->regs[KVTABLE_L_OFF]) {
+			xband_set_here_latch(gen, 1, "DecExcept error-vector fetch");
+		}
 		// Trace exception-vector fetches in patch context (game patch
 		// installed = vtable set). Shows which exception fires inside a
 		// patch handler — the crash-to-OS path reads vec 2/3 at $08/$0C.

@@ -68,6 +68,11 @@ typedef struct xband_uart {
 int   xband_uart_open(xband_uart *u, int tcp_port);
 void  xband_uart_close(xband_uart *u);
 
+/* Once-per-frame idle pump (called from the render loop): accepts daemon
+ * connections and shuttles bytes even while the firmware is not polling the
+ * UART registers (it only does so after the user clicks Connect). */
+void  xband_uart_idle_pump(void);
+
 /* Register access (called from xband.c FRED dispatcher). All bytes. */
 void    xband_uart_write_tx(xband_uart *u, uint8_t value);
 uint8_t xband_uart_read_rx (xband_uart *u);

@@ -19,6 +19,7 @@
 #include "config.h"
 #include "controller_info.h"
 #include "xband_sync.h"
+#include "xband_uart.h"
 
 #ifndef DISABLE_OPENGL
 #ifdef USE_GLES
@@ -1725,6 +1726,9 @@ void render_framebuffer_updated(uint8_t which, int width)
 	// unset the tick is a no-op. Lives here because this function is called
 	// exactly once per rendered frame from genesis.c::vdp_frame_complete().
 	xband_sync_tick();
+	// Accept/teardown daemon TCP connections even while the firmware is not
+	// polling the UART registers (see xband_uart_idle_pump).
+	xband_uart_idle_pump();
 	if (sync_src == SYNC_AUDIO_THREAD || sync_src == SYNC_EXTERNAL) {
 		SDL_LockMutex(frame_mutex);
 			while (frame_queue_len == 4) {

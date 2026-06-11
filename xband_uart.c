@@ -210,6 +210,13 @@ static double xb_tx_period(void)
 
 /* ---- Pump: drive the bridge from the main thread ---- */
 
+// Registered instance for the once-per-frame idle pump (render loop). The
+// register-access pumps alone are not enough: the firmware only polls the
+// UART once the user clicks Connect, so without an idle pump the listen
+// backlog (depth 1) can stay clogged by a dead pending connection and every
+// later daemon dial gets ECONNREFUSED.
+static xband_uart *xb_idle_uart;
+
 static void xband_uart_pump(xband_uart *u)
 {
 	if (u->listen_fd == (intptr_t)XB_INVALID_SOCK) return;
@@ -315,12 +322,23 @@ int xband_uart_open(xband_uart *u, int tcp_port)
 	if (listen(s, 1) < 0) { perror("listen"); xb_close_sock(s); return -1; }
 	xb_set_nonblock(s);
 	u->listen_fd = (intptr_t)s;
+	xb_idle_uart = u;
 	fprintf(stderr, "[xband-uart] listening on 127.0.0.1:%d\n", tcp_port);
 	return 0;
 }
 
+void xband_uart_idle_pump(void)
+{
+	if (xb_idle_uart) {
+		xband_uart_pump(xb_idle_uart);
+	}
+}
+
 void xband_uart_close(xband_uart *u)
 {
+	if (xb_idle_uart == u) {
+		xb_idle_uart = NULL;
+	}
 	if (u->listen_fd != (intptr_t)XB_INVALID_SOCK) {
 		xb_close_sock((xb_sock)u->listen_fd);
 		u->listen_fd = (intptr_t)XB_INVALID_SOCK;
@@ -337,7 +355,16 @@ void xband_uart_close(xband_uart *u)
 void xband_uart_write_tx(xband_uart *u, uint8_t value)
 {
 	xband_uart_pump(u);            // try to deliver before we push
-	if (!fifo_full(&u->tx)) fifo_push(&u->tx, value);
+	if (fifo_full(&u->tx)) {
+		// The real wire never exerts backpressure — it transmits whether
+		// or not anyone listens. A full software FIFO here means the TCP
+		// peer is gone/stalled; drop the oldest byte so the firmware's
+		// txFull poll loop cannot spin forever (observed as a "frozen"
+		// instance after the peer crashed mid-game — the protocol's own
+		// timeouts then take over and return the box to the OS).
+		(void)fifo_pop(&u->tx);
+	}
+	fifo_push(&u->tx, value);
 	xband_uart_pump(u);            // try to deliver again right away
 	// Mark the shift register busy for one byte-period. status1 reads
 	// will report txFull=1 until this time elapses, regardless of FIFO
