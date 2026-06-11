@@ -51,6 +51,14 @@ void xband_sync_close(void);
 int  xband_sync_link_up(void);
 /* Queue one game-time TX byte for the next frame barrier. */
 void xband_sync_queue_tx(unsigned char b);
+/* Inject the previous barrier's parked peer payload into the RX FIFO.
+ * Called by the UART status/rx reads BEFORE evaluating the FIFO — but only
+ * effective once released by xband_sync_release_pending(), which fires on
+ * the level-6 vector fetch (start of a VBL handler). This stops the
+ * dataLate retry spin from stealing the NEXT frame's triple when the
+ * barrier point falls inside the spin. */
+void xband_sync_drain_pending(void);
+void xband_sync_release_pending(void);
 
 #ifdef __cplusplus
 }

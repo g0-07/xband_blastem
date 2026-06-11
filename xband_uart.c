@@ -286,6 +286,22 @@ static void xband_uart_pump(xband_uart *u)
 				(void)fifo_pop(&u->rx);
 				u->overrun = 1;
 			}
+			// GameTalk-phase detector: the daemon forwards a 30x 0xAE
+			// connect-token burst at P2P start. Three consecutive 0xAE on
+			// the daemon path mark the (sticky) switch to GameTalk — from
+			// then on ALL firmware TX rides the lockstep tunnel (see
+			// xband_uart.h gt_mode).
+			if (!u->gt_mode) {
+				if (b == 0xAE) {
+					if (++u->ae_run >= 3) {
+						u->gt_mode = 1;
+						fprintf(stderr, "[xband-uart] GameTalk phase detected (0xAE burst) — TX now rides the lockstep tunnel\n");
+						fflush(stderr);
+					}
+				} else {
+					u->ae_run = 0;
+				}
+			}
 			fifo_push(&u->rx, b);
 			if (period > 0) {
 				// schedule next push relative to "now or last_due", whichever
@@ -392,9 +408,11 @@ void xband_uart_close(xband_uart *u)
 void xband_uart_write_tx(xband_uart *u, uint8_t value)
 {
 	xband_uart_pump(u);            // try to deliver before we push
-	if (u->tunnel_tx && xband_sync_link_up()) {
-		// GameTalk: route through the lockstep barrier message —
-		// frame-deterministic delivery to the peer (see xband_sync.h).
+	if (u->gt_mode && xband_sync_link_up()) {
+		// GameTalk phase (sticky since the 0xAE burst): ALL TX — patch
+		// echoes AND the OS-call handshake bytes that run in latch=1
+		// windows — rides the lockstep barrier. One transport, one
+		// latency, frame-deterministic (see xband_uart.h gt_mode).
 		xband_sync_queue_tx(value);
 	} else {
 		if (fifo_full(&u->tx)) {
@@ -430,6 +448,7 @@ void xband_uart_write_tx(xband_uart *u, uint8_t value)
 uint8_t xband_uart_read_rx(xband_uart *u)
 {
 	xband_uart_pump(u);
+	xband_sync_drain_pending();  // read-synchronous tunnel ingest
 	uint8_t b = fifo_pop(&u->rx);
 	if (trace_active()) {
 		g_trace.rx_reads++;
@@ -466,6 +485,7 @@ uint8_t xband_uart_read_status1(xband_uart *u)
 uint8_t xband_uart_read_status2(xband_uart *u)
 {
 	xband_uart_pump(u);
+	xband_sync_drain_pending();  // read-synchronous tunnel ingest
 	uint8_t s = 0;
 	if (!fifo_empty(&u->rx)) s |= UART_S2_RX_READY;
 	if (trace_active()) {

@@ -65,12 +65,20 @@ typedef struct xband_uart {
 	// stale flood bytes cannot pile up past the firmware's maxLatency flush
 	// assumption), 0 during boot/ServerTalk (patch streaming needs bursts).
 	int      rx_drop_cap;
-	// GameTalk tunnel routing (set by xband.c on HERE-latch transitions):
-	// while the game runs (latch clear) TX bytes go into the lockstep
-	// barrier message (xband_sync_queue_tx) for frame-deterministic
-	// delivery to the peer; ServerTalk TX (latch set) keeps the daemon TCP
-	// route. RX accepts both sources into the same FIFO. Only effective
-	// while the sync link is up — solo instances behave as before.
+	// GameTalk tunnel routing. The HERE latch turned out to be the WRONG
+	// channel discriminator: the patch's OS calls (OSGTSession_EstablishSynch
+	// etc.) run inside mapos windows with the latch SET, so their handshake
+	// bytes leaked onto the daemon path (~6 B/s) while the patch's own echo
+	// triples used the tunnel — two transports with different latencies
+	// reordering one GameTalk stream. The correct discriminator is the
+	// GAMETALK PHASE itself, detected by the daemon's 30x 0xAE connect-token
+	// burst at P2P start (sticky: the daemon session never returns to
+	// matchmaking). From then on ALL TX rides the lockstep barrier,
+	// regardless of latch state. Only effective while the sync link is up.
+	uint8_t  gt_mode;
+	// Consecutive-0xAE counter for the burst detector.
+	uint8_t  ae_run;
+	// Latch mirror, set by xband.c (no longer used for TX routing).
 	uint8_t  tunnel_tx;
 } xband_uart;
 

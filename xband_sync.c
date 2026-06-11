@@ -238,11 +238,36 @@ static void xs_drop_peer(const char *why)
 
 static uint8_t  g_txq[255];
 static unsigned g_txq_n;
+static uint8_t  g_pending[255];
+static unsigned g_pending_n;
 static uint64_t g_tunnel_tx_total, g_tunnel_rx_total;
 
 int xband_sync_link_up(void)
 {
 	return g_peer != XS_INVALID;
+}
+
+static unsigned g_pending_armed;
+
+void xband_sync_release_pending(void)
+{
+	g_pending_armed = 1;
+}
+
+void xband_sync_drain_pending(void)
+{
+	// Only ingest once released by the level-6 vector fetch ($78 read) —
+	// i.e. at the START of a VBL handler. Without this gate the dataLate
+	// retry spin (which spans the barrier point in the emulation stream)
+	// would steal the triple that belongs to the NEXT frame's read,
+	// perpetuating a late/caught cycle until a spin misses the barrier
+	// by scheduler chance -> lostSync.
+	if (g_pending_n && g_pending_armed) {
+		xband_uart_ingest_rx(xband_uart_active(), g_pending, (int)g_pending_n);
+		g_tunnel_rx_total += g_pending_n;
+		g_pending_n = 0;
+		g_pending_armed = 0;
+	}
 }
 
 void xband_sync_queue_tx(unsigned char b)
@@ -315,9 +340,29 @@ void xband_sync_tick(void)
 	uint8_t payload[sizeof g_txq];
 	if (payload_n) {
 		if (xs_recv_all(payload, payload_n, "recv-payload") < 0) return;
-		xband_uart_ingest_rx(xband_uart_active(), payload, payload_n);
-		g_tunnel_rx_total += payload_n;
 	}
+	// DOUBLE-BUFFERED, READ-SYNCHRONOUS INGEST: the barrier runs in the
+	// render path at ~line 230, six lines AFTER the VBL read (line 224) —
+	// bytes ingested here directly would land just behind the read that
+	// needs them, and the miss WANDERS with the calibrated latency (wait
+	// times and delivery scale together), so every read went dataLate at
+	// any latency. Instead the received payload is parked and injected
+	// into the RX FIFO by xband_sync_drain_pending(), which the UART
+	// status/rx reads call FIRST — visibility is synchronous with the
+	// firmware's own poll, independent of the render line. The +1 barrier
+	// park also keeps the measured latency at 2 frames so the firmware's
+	// holdoff always has a full frame of slack.
+	if (g_pending_n) {
+		// previous barrier's payload not yet drained by a read (firmware
+		// did not run a VBL handler this frame) — force-flush it now so
+		// ordering is preserved before parking the new one.
+		xband_uart_ingest_rx(xband_uart_active(), g_pending, (int)g_pending_n);
+		g_tunnel_rx_total += g_pending_n;
+		g_pending_n = 0;
+	}
+	memcpy(g_pending, payload, payload_n);
+	g_pending_n = payload_n;
+	g_pending_armed = 0;
 
 	// Periodic heartbeat log so we can confirm the link is alive without
 	// per-frame spam.

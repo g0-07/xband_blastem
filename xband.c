@@ -603,8 +603,40 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const c
 		#define PVAR_W(off) sr[(base + (off)) >> 1]
 		#define PVAR_L(off) (((uint32_t)PVAR_W(off) << 16) | PVAR_W((off) + 2))
 		#define PVAR_B(off) (((uint8_t *)gen->save_storage)[(base + (off)) ^ 1])
-		fprintf(stderr, "[xband-err] errorType=$%04X late=%u caughtLate=%u lostSync=%u fifoEmpty=%u syncSkips=%u gameFrames=%u latency=%u leader=%u holdoff=$%02X\n",
-			PVAR_W(0x34), PVAR_L(0xDE), PVAR_L(0xE6), PVAR_L(0xE2),
+		// localGameError (GameParams+$6C) carries the d6 code gameLoopError
+		// saw — errorType only gets written by reportError and stays 0 for
+		// per-cycle recoveries. GameParams pointer lives in the zero page
+		// at gGameBase+$1C ($DC or $11C depending on build); follow it into
+		// the $3C window or work RAM.
+		uint16_t lge = 0xFFFF, erecov = 0xFFFF;
+		uint8_t  csum = 0, touts = 0;
+		uint32_t gp = 0;
+		for (int cand = 0; cand < 2; cand++) {
+			uint32_t slot = cand ? 0x11C : 0xDC;
+			uint32_t p = ((uint32_t)sr[slot >> 1] << 16) | sr[(slot + 2) >> 1];
+			if ((p & 0xFF0000) == 0x3C0000) {
+				uint32_t off = p & 0xFFFF;
+				gp = p;
+				lge    = sr[(off + 0x6C) >> 1];
+				erecov = sr[(off + 0x6E) >> 1];
+				csum   = ((uint8_t *)gen->save_storage)[(off + 0x70) ^ 1];
+				touts  = ((uint8_t *)gen->save_storage)[(off + 0x71) ^ 1];
+				break;
+			}
+			if ((p & 0xFF0000) == 0xFF0000 && gen->work_ram) {
+				uint8_t *wr = (uint8_t *)gen->work_ram;
+				uint32_t off = p & 0xFFFF;
+				gp = p;
+				lge    = (uint16_t)((wr[(off + 0x6C) ^ 1] << 8) | wr[(off + 0x6D) ^ 1]);
+				erecov = (uint16_t)((wr[(off + 0x6E) ^ 1] << 8) | wr[(off + 0x6F) ^ 1]);
+				csum   = wr[(off + 0x70) ^ 1];
+				touts  = wr[(off + 0x71) ^ 1];
+				break;
+			}
+		}
+		fprintf(stderr, "[xband-err] errorType=$%04X localGameError=$%04X recovers=%u csum=%u touts=%u gp=$%06X late=%u caughtLate=%u lostSync=%u fifoEmpty=%u syncSkips=%u gameFrames=%u latency=%u leader=%u holdoff=$%02X\n",
+			PVAR_W(0x34), lge, erecov, csum, touts, gp,
+			PVAR_L(0xDE), PVAR_L(0xE6), PVAR_L(0xE2),
 			PVAR_L(0xDA), PVAR_L(0xD6), PVAR_L(0xEA), PVAR_B(0xF0),
 			PVAR_B(0xF1), PVAR_B(0xF3));
 		#undef PVAR_W
@@ -977,6 +1009,15 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	// routing (game_cart if HereAssert, etc.).
 	uint8_t kenblh = x->regs[KENBLH_OFF];
 	if ((kenblh & 0x80) && address < 0x100) {
+		// Level-6 vector fetch = start of a VBL handler: release the
+		// parked tunnel payload so THIS handler's read sees it — and the
+		// dataLate retry spin of the PREVIOUS handler could not steal it
+		// (see xband_sync_release_pending). GET78 reads also land here;
+		// harmless — an early release only matters after the next barrier
+		// parks, and that release belongs to the next handler anyway.
+		if (address == 0x78) {
+			xband_sync_release_pending();
+		}
 		return ((uint16_t *)gen->save_storage)[address >> 1];
 	}
 	// Legacy narrow routing — kept as fallback for when zero_page_enable=0
@@ -1327,13 +1368,13 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 		// (lucky refresh phase) while the slave caught none (unlucky phase)
 		// — every run died in 4 TX.
 		uint8_t use_budget = !x->here_latch &&
-			!(x->uart.tunnel_tx && xband_sync_link_up());
+			!(x->uart.gt_mode && xband_sync_link_up());
 		{
 			static uint8_t last_ub = 0xFF;
 			if (use_budget != last_ub) {
 				last_ub = use_budget;
-				fprintf(stderr, "[xband-gate] use_budget=%d (latch=%d tunnel_tx=%d link=%d)\n",
-					use_budget, x->here_latch, x->uart.tunnel_tx, xband_sync_link_up());
+				fprintf(stderr, "[xband-gate] use_budget=%d (latch=%d gt_mode=%d link=%d)\n",
+					use_budget, x->here_latch, x->uart.gt_mode, xband_sync_link_up());
 				fflush(stderr);
 			}
 		}
