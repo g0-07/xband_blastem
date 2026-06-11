@@ -698,7 +698,26 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 				(address & 2) ? "ctl" : "kill", value, (unsigned)address,
 				m68k->last_prefetch_address);
 		}
-	} else if ((x->control & BIT_ROM_HI && address < 0x200000) || (address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
+	} else if (((x->regs[KENBLH_OFF] & 0x80) && address < 0x100) ||
+	           (x->here_latch && (x->control & BIT_ROM_HI) && address < 0x200000) ||
+	           (x->here_latch && address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
+		// First condition: zero-page mirror WRITE side. The READ side routes
+		// $0..$FF to save_storage whenever zero_page_enable is set,
+		// REGARDLESS of kHereAssert/ctl — the write side must mirror that,
+		// or OS lowmem stores made in a no-RomHi ctl window are silently
+		// dropped. That exact hole ate the gGameParams pointer ($DC) during
+		// StartGame's map shuffle: _AskForReplay later found params==NULL,
+		// skipped the rematch dialog and fell into the full-restart path.
+		//
+		// Conditions 2+3 are gated on the HERE latch: with FRED transparent
+		// (latch=0, game running) the game-time ctl ($16) still has RomHi
+		// set, but writes below $200000 belong to the GAME CART bus — real
+		// hardware drops them in ROM. Routing them to save_storage let MK2's
+		// stray ROM-space writes corrupt the protected SRAM: one zeroed the
+		// dispatcher selector entry at $F7FA mid-game, RestoreSegaOS's
+		// _VerifyHealthyDispatcher CRC then failed at series end → osDead →
+		// kMaintainOSState stripped → gGamePatchParams nulled → full reset
+		// instead of the rematch dialog (L7).
 		gen->save_storage[(address & 0xFFFF) ^ 1] = value;
 		m68k_handle_code_write(address, m68k);
 		// Per-write safe-RAM-mirror invalidation removed — was generating
@@ -728,7 +747,10 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 		// Word write to the soft alias: low byte lands on the odd (live)
 		// lane — matches the hardware bus behaviour.
 		return xband_write_b(address | 1, context, value);
-	} else if ((x->control & BIT_ROM_HI && address < 0x200000) || (address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
+	} else if (((x->regs[KENBLH_OFF] & 0x80) && address < 0x100) ||
+	           (x->here_latch && (x->control & BIT_ROM_HI) && address < 0x200000) ||
+	           (x->here_latch && address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
+		// Zero-page mirror write side + latch gating — see byte variant.
 		gen->save_storage[address & 0xFFFE] = value;
 		gen->save_storage[(address & 0xFFFE) | 1] = value >> 8;
 		m68k_handle_code_write(address, m68k);

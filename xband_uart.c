@@ -504,6 +504,18 @@ uint8_t xband_uart_read_status2(xband_uart *u)
 void xband_uart_write_control1(xband_uart *u, uint8_t value)
 {
 	u->control1 = value;
+	// kMresetModem (bit 1) — the firmware's _PInit() reset sequence. The
+	// box is (re)booting: clear the sticky GameTalk mode so ServerTalk TX
+	// goes back to the daemon route (re-login / result upload). gt_mode
+	// re-arms on the next 0xAE burst.
+	if (value & 0x02) {
+		if (u->gt_mode) {
+			fprintf(stderr, "[xband-uart] firmware reset — leaving GameTalk mode (TX back to daemon)\n");
+			fflush(stderr);
+		}
+		u->gt_mode = 0;
+		u->ae_run = 0;
+	}
 	if (trace_active())
 		fprintf(stderr, "[xband-trace] @%.3fs MSTATUS1 <- %02x\n", mono_now(), value);
 }
