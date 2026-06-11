@@ -13,6 +13,7 @@
  */
 
 #include "xband_uart.h"
+#include "xband_sync.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -353,6 +354,23 @@ void xband_uart_idle_pump(void)
 	}
 }
 
+xband_uart *xband_uart_active(void)
+{
+	return xb_idle_uart;
+}
+
+void xband_uart_ingest_rx(xband_uart *u, const unsigned char *buf, int n)
+{
+	if (!u) return;
+	for (int i = 0; i < n; i++) {
+		while (u->rx_drop_cap > 0 && fifo_count(&u->rx) >= (size_t)u->rx_drop_cap) {
+			(void)fifo_pop(&u->rx);
+			u->overrun = 1;
+		}
+		fifo_push(&u->rx, buf[i]);
+	}
+}
+
 void xband_uart_close(xband_uart *u)
 {
 	if (xb_idle_uart == u) {
@@ -374,16 +392,22 @@ void xband_uart_close(xband_uart *u)
 void xband_uart_write_tx(xband_uart *u, uint8_t value)
 {
 	xband_uart_pump(u);            // try to deliver before we push
-	if (fifo_full(&u->tx)) {
-		// The real wire never exerts backpressure — it transmits whether
-		// or not anyone listens. A full software FIFO here means the TCP
-		// peer is gone/stalled; drop the oldest byte so the firmware's
-		// txFull poll loop cannot spin forever (observed as a "frozen"
-		// instance after the peer crashed mid-game — the protocol's own
-		// timeouts then take over and return the box to the OS).
-		(void)fifo_pop(&u->tx);
+	if (u->tunnel_tx && xband_sync_link_up()) {
+		// GameTalk: route through the lockstep barrier message —
+		// frame-deterministic delivery to the peer (see xband_sync.h).
+		xband_sync_queue_tx(value);
+	} else {
+		if (fifo_full(&u->tx)) {
+			// The real wire never exerts backpressure — it transmits whether
+			// or not anyone listens. A full software FIFO here means the TCP
+			// peer is gone/stalled; drop the oldest byte so the firmware's
+			// txFull poll loop cannot spin forever (observed as a "frozen"
+			// instance after the peer crashed mid-game — the protocol's own
+			// timeouts then take over and return the box to the OS).
+			(void)fifo_pop(&u->tx);
+		}
+		fifo_push(&u->tx, value);
 	}
-	fifo_push(&u->tx, value);
 	xband_uart_pump(u);            // try to deliver again right away
 	// Mark the shift register busy for one byte-period. status1 reads
 	// will report txFull=1 until this time elapses, regardless of FIFO

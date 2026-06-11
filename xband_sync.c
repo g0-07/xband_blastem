@@ -8,6 +8,7 @@
  */
 
 #include "xband_sync.h"
+#include "xband_uart.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -233,6 +234,46 @@ static void xs_drop_peer(const char *why)
 	g_peer = XS_INVALID;
 }
 
+/* ---- GameTalk tunnel state (see xband_sync.h) ---- */
+
+static uint8_t  g_txq[255];
+static unsigned g_txq_n;
+static uint64_t g_tunnel_tx_total, g_tunnel_rx_total;
+
+int xband_sync_link_up(void)
+{
+	return g_peer != XS_INVALID;
+}
+
+void xband_sync_queue_tx(unsigned char b)
+{
+	if (g_txq_n < sizeof g_txq) {
+		g_txq[g_txq_n++] = b;
+	}
+	// Overflow (255 bytes in one frame) cannot happen for GameTalk traffic:
+	// the firmware's txFull pacing caps emission at ~4 bytes per frame.
+}
+
+// recv exactly len bytes (blocking). Returns 0 on success, -1 on drop.
+static int xs_recv_all(uint8_t *buf, int len, const char *what)
+{
+	int got = 0;
+	while (got < len) {
+		int n = recv(g_peer, (char *)buf + got, len - got, 0);
+		if (n > 0) { got += n; continue; }
+		if (n == 0) { xs_drop_peer("close"); return -1; }
+#ifdef _WIN32
+		xs_drop_peer(what);
+		return -1;
+#else
+		if (errno == EINTR) continue;
+		xs_drop_peer(what);
+		return -1;
+#endif
+	}
+	return 0;
+}
+
 void xband_sync_tick(void)
 {
 	if (g_mode == XS_MODE_OFF) return;
@@ -244,33 +285,38 @@ void xband_sync_tick(void)
 		if (g_peer == XS_INVALID) return; // still waiting — skip sync this frame
 	}
 
-	// Phase-lock exchange: send our counter byte, then block on peer's byte.
-	// One byte per frame is enough — counter LSB is for debugging only.
+	// Phase-lock exchange + GameTalk tunnel: send [seq][n][payload], then
+	// block on the peer's message. The barrier guarantees that bytes the
+	// peer emitted during its frame N are in our RX FIFO before our frame
+	// N+1 begins — frame-deterministic delivery, no wall-clock in the path.
 	g_frame_count++;
-	uint8_t out = (uint8_t)(g_frame_count & 0xFF);
-	uint8_t in;
+	uint8_t msg[2 + sizeof g_txq];
+	msg[0] = (uint8_t)(g_frame_count & 0xFF);
+	msg[1] = (uint8_t)g_txq_n;
+	memcpy(msg + 2, g_txq, g_txq_n);
+	int total = 2 + (int)g_txq_n;
+	g_tunnel_tx_total += g_txq_n;
+	g_txq_n = 0;
 
-	int sent = send(g_peer, (const char *)&out, 1, 0);
-	if (sent != 1) {
-		xs_drop_peer("send");
-		return;
+	int off = 0;
+	while (off < total) {
+		int sent = send(g_peer, (const char *)msg + off, total - off, 0);
+		if (sent <= 0) {
+			xs_drop_peer("send");
+			return;
+		}
+		off += sent;
 	}
 
-	// Blocking recv with MSG_WAITALL semantics — loop until we get the byte.
-	int got = 0;
-	while (got < 1) {
-		int n = recv(g_peer, (char *)&in, 1, 0);
-		if (n == 1) { got = 1; break; }
-		if (n == 0) { xs_drop_peer("close"); return; }
-		// n < 0 — fatal unless interrupted
-#ifdef _WIN32
-		xs_drop_peer("recv");
-		return;
-#else
-		if (errno == EINTR) continue;
-		xs_drop_peer("recv");
-		return;
-#endif
+	uint8_t hdr[2];
+	if (xs_recv_all(hdr, 2, "recv-hdr") < 0) return;
+	uint8_t in = hdr[0];
+	uint8_t payload_n = hdr[1];
+	uint8_t payload[sizeof g_txq];
+	if (payload_n) {
+		if (xs_recv_all(payload, payload_n, "recv-payload") < 0) return;
+		xband_uart_ingest_rx(xband_uart_active(), payload, payload_n);
+		g_tunnel_rx_total += payload_n;
 	}
 
 	// Periodic heartbeat log so we can confirm the link is alive without
@@ -278,9 +324,11 @@ void xband_sync_tick(void)
 	double now = xs_mono_now();
 	if (g_last_log_due == 0.0) g_last_log_due = now + 5.0;
 	if (now >= g_last_log_due) {
-		fprintf(stderr, "[xband-sync] frame %llu, peer=%u (delta=%d)\n",
+		fprintf(stderr, "[xband-sync] frame %llu, peer=%u (delta=%d) tunnel tx=%llu rx=%llu\n",
 			(unsigned long long)g_frame_count, (unsigned)in,
-			(int)((int8_t)((int)out - (int)in)));
+			(int)((int8_t)((int)(g_frame_count & 0xFF) - (int)in)),
+			(unsigned long long)g_tunnel_tx_total,
+			(unsigned long long)g_tunnel_rx_total);
 		g_last_log_due = now + 5.0;
 	}
 }

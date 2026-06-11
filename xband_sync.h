@@ -36,6 +36,22 @@ void xband_sync_init(void);
 void xband_sync_tick(void);
 void xband_sync_close(void);
 
+/* ---- GameTalk tunnel ----
+ *
+ * The per-frame barrier message also carries the UART bytes the firmware
+ * emitted this frame while in game-time (HERE latch clear): message format
+ * [seq:1][n:1][payload:n]. Delivery is frame-deterministic BY CONSTRUCTION:
+ * bytes sent during peer frame N are ingested into our RX FIFO at our
+ * frame-N barrier, before frame N+1 begins — no wall-clock, no daemon hop,
+ * no scheduler jitter in the GameTalk path. ServerTalk (HERE latch set)
+ * keeps using the daemon TCP route untouched.
+ */
+
+/* 1 while the peer link is up (tunnel usable). */
+int  xband_sync_link_up(void);
+/* Queue one game-time TX byte for the next frame barrier. */
+void xband_sync_queue_tx(unsigned char b);
+
 #ifdef __cplusplus
 }
 #endif

@@ -65,6 +65,13 @@ typedef struct xband_uart {
 	// stale flood bytes cannot pile up past the firmware's maxLatency flush
 	// assumption), 0 during boot/ServerTalk (patch streaming needs bursts).
 	int      rx_drop_cap;
+	// GameTalk tunnel routing (set by xband.c on HERE-latch transitions):
+	// while the game runs (latch clear) TX bytes go into the lockstep
+	// barrier message (xband_sync_queue_tx) for frame-deterministic
+	// delivery to the peer; ServerTalk TX (latch set) keeps the daemon TCP
+	// route. RX accepts both sources into the same FIFO. Only effective
+	// while the sync link is up — solo instances behave as before.
+	uint8_t  tunnel_tx;
 } xband_uart;
 
 /* Lifecycle. xband_uart_open returns 0 on success.
@@ -77,6 +84,14 @@ void  xband_uart_close(xband_uart *u);
  * connections and shuttles bytes even while the firmware is not polling the
  * UART registers (it only does so after the user clicks Connect). */
 void  xband_uart_idle_pump(void);
+
+/* The registered (active) UART instance, or NULL. Used by the lockstep
+ * tunnel to ingest peer bytes. */
+xband_uart *xband_uart_active(void);
+
+/* Ingest peer bytes into the RX FIFO (same backlog-cap/overrun semantics
+ * as the TCP pump). Called from xband_sync_tick — same thread. */
+void  xband_uart_ingest_rx(xband_uart *u, const unsigned char *buf, int n);
 
 /* Register access (called from xband.c FRED dispatcher). All bytes. */
 void    xband_uart_write_tx(xband_uart *u, uint8_t value);

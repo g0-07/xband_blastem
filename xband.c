@@ -592,6 +592,10 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const c
 	// Stale-backlog cap follows the latch (see xband_uart.h rx_drop_cap):
 	// bounded in game-time, unlimited during boot/ServerTalk.
 	x->uart.rx_drop_cap = new_here ? 0 : 28;
+	// GameTalk tunnel routing follows the latch too (see xband_uart.h
+	// tunnel_tx): game-time TX goes through the lockstep barrier, OS-time
+	// TX (ServerTalk + post-game GT resolve) keeps the daemon route.
+	x->uart.tunnel_tx = new_here ? 0 : 1;
 	fprintf(stderr, "[xband-here] latch -> %d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
 		new_here, why, x->kill, x->control,
 		gen->m68k ? gen->m68k->last_prefetch_address : 0);
