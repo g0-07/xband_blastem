@@ -47,7 +47,7 @@
 static volatile int xband_recover_armed = 0;
 int xband_arm_recover(void);
 void xband_disarm_recover(void);
-void *xband_try_recover_native(uint32_t fault_addr);
+void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx);
 
 /* ---- Patch-engine trace ----
  *
@@ -1491,12 +1491,18 @@ void xband_disarm_recover(void)
  * (PC, regs, etc.) and return a NATIVE code pointer (host address in JIT arena)
  * to resume execution at. Otherwise return NULL — JIT falls through to
  * fatal_error. */
-void *xband_try_recover_native(uint32_t fault_addr)
+void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 {
-	extern system_header *current_system;
 	extern code_ptr get_native_address_trans(m68k_context *context, uint32_t address);
 	if (!xband_recover_armed) return NULL;
-	if (!current_system) return NULL;
+	// Resolve the genesis context from the FAULTING m68k, not from the
+	// global current_system: during ESC menu suspend/resume the global
+	// points at the MENU system while the game 68k is still executing —
+	// the hook then bailed and the $40 dispatcher fetch hit fatal_error
+	// ("attempted to execute code at unmapped or I/O address 40").
+	m68k_context *fault_m68k = (m68k_context *)m68k_ctx;
+	if (!fault_m68k || !fault_m68k->system) return NULL;
+	genesis_context *fault_gen = (genesis_context *)fault_m68k->system;
 	// ZERO-PAGE EXECUTION ($0..$1FF) — the magicAddr trick. mapgame /
 	// returnToOS / goaway all end in `jmp magicAddr.w` (magicAddr = $FE,
 	// containing an RTE the patch wrote there). On real FRED the zero-page
@@ -1508,7 +1514,7 @@ void *xband_try_recover_native(uint32_t fault_addr)
 	// (chunk[7], MMAP_CODE) — the core's real RTE executes there and the
 	// post-RTE jump translates against the already-flipped mapping.
 	{
-		genesis_context *zgen = (genesis_context *)current_system;
+		genesis_context *zgen = fault_gen;
 		uint32_t zaddr = fault_addr & 0xFFFFFF;
 		if (zgen->extra && zgen->m68k && zaddr < 0x200) {
 			// The XBAND-OS dispatcher lives at $40 in the zero page — this
@@ -1549,8 +1555,8 @@ void *xband_try_recover_native(uint32_t fault_addr)
 	static int recover_count = 0;
 	static uint32_t last_recover_cycle = 0;
 	{
-		uint32_t cyc = ((genesis_context*)current_system)->m68k
-			? ((genesis_context*)current_system)->m68k->current_cycle : 0;
+		uint32_t cyc = fault_gen->m68k
+			? fault_gen->m68k->current_cycle : 0;
 		// Reset counter if the game made real progress between recoveries
 		// (>100k cycles ≈ 1.4 ms of m68k time). The recover_count limit is
 		// a sanity guard against infinite-loop, not a global "we tried 3
@@ -1563,15 +1569,14 @@ void *xband_try_recover_native(uint32_t fault_addr)
 	recover_count++;
 	fprintf(stderr, "[xband-recover] iter #%d  fault=$%08X  A7=$%08X\n",
 		recover_count, fault_addr,
-		((genesis_context*)current_system)->m68k ?
-			((genesis_context*)current_system)->m68k->aregs[7] : 0);
+		fault_gen->m68k ? fault_gen->m68k->aregs[7] : 0);
 	if (recover_count >= 6) {
 		fprintf(stderr, "[xband-recover] giving up after %d consecutive iterations\n",
 			recover_count);
 		fflush(stderr);
 		return NULL;  // fall through to fatal_error
 	}
-	genesis_context *gen = (genesis_context *)current_system;
+	genesis_context *gen = fault_gen;
 	if (!gen->extra || !gen->m68k) return NULL;
 	xband *x = gen->extra;
 	if (!(x->kill & BIT_HERE_ASSERT)) return NULL;

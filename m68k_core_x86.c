@@ -2464,7 +2464,10 @@ void translate_m68k_move_from_sr(m68k_options *opts, m68kinst *inst, host_ea *sr
 extern void xband_dump_state(uint32_t fault_addr);
 // Bus-error recovery: returns 0 if no recovery possible, OR a native code
 // pointer (host address in JIT arena) to resume execution at. Lives in xband.c.
-extern void *xband_try_recover_native(uint32_t fault_addr);
+// Takes the faulting m68k context explicitly — the global current_system can
+// point at the MENU system during ESC suspend/resume while the game 68k is
+// still executing (observed: $40 dispatcher fetch → bogus fatal_error).
+extern void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx);
 
 void m68k_out_of_bounds_execution(uint32_t address)
 {
@@ -2483,7 +2486,7 @@ void translate_out_of_bounds(m68k_options *opts, uint32_t address)
 	// (which would be cross-function UB for __builtin_setjmp/longjmp).
 	call(code, opts->gen.save_context);
 	push_r(code, opts->gen.context_reg);
-	call_args_abi(code, (code_ptr)xband_try_recover_native, 1, opts->gen.scratch1);
+	call_args_abi(code, (code_ptr)xband_try_recover_native, 2, opts->gen.scratch1, opts->gen.context_reg);
 	pop_r(code, opts->gen.context_reg);
 	mov_rr(code, RAX, opts->gen.scratch1, SZ_PTR);  // RAX = recover result → scratch1
 	// If non-zero, reload context and jmp to recovered native code.
