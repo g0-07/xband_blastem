@@ -1214,6 +1214,26 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			static char why[48];
 			snprintf(why, sizeof why, "DecExcept vector #%u fetch",
 				(unsigned)(address >> 2));
+			// Dump the freshly pushed exception frame (16 bytes at SSP):
+			// group-0 faults (bus/address error) prepend FC+fault-addr+IR
+			// before SR/PC — enough to recover the return PC and fault site.
+			{
+				static int frame_log = 0;
+				uint32_t a7 = m68k->aregs[7];
+				if (frame_log < 8 && gen->work_ram && (a7 & 0xFF0000) == 0xFF0000) {
+					frame_log++;
+					uint8_t *wr = (uint8_t *)gen->work_ram;
+					char buf[64];
+					int n = 0;
+					for (int i = 0; i < 16 && n < (int)sizeof(buf) - 4; i += 2) {
+						uint32_t off = (a7 + i) & 0xFFFF;
+						n += snprintf(buf + n, sizeof(buf) - n, "%02X%02X ",
+							wr[off ^ 1], wr[(off + 1) ^ 1]);
+					}
+					fprintf(stderr, "[xband-frame] vec#%u A7=$%06X: %s\n",
+						(unsigned)(address >> 2), a7, buf);
+				}
+			}
 			xband_set_here_latch(gen, HERE_EXCEPTION_PUSH, why);
 		}
 		// Trace exception-vector fetches in patch context (game patch
