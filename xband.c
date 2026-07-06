@@ -1797,6 +1797,20 @@ void xband_dump_state(uint32_t fault_addr)
 		}
 		fprintf(stderr, "\n");
 	}
+	// Supervisor stack (A7-8..A7+56): exception frame + the return chain
+	// beneath it — recovers who ran last before a wild jump.
+	if (gen->m68k && gen->work_ram &&
+	    (gen->m68k->aregs[7] & 0xFF0000) == 0xFF0000) {
+		uint8_t *wr = (uint8_t *)gen->work_ram;
+		uint32_t a7 = gen->m68k->aregs[7];
+		fprintf(stderr, "  stack @A7-8..A7+56:");
+		for (int i = -8; i < 56; i += 2) {
+			uint32_t off = (a7 + i) & 0xFFFF;
+			if (i % 16 == 0) fprintf(stderr, "\n   %+3d:", i);
+			fprintf(stderr, " %02X%02X", wr[off ^ 1], wr[(off + 1) ^ 1]);
+		}
+		fprintf(stderr, "\n");
+	}
 	fprintf(stderr, "  control = %s\n", ctl);
 	fprintf(stderr, "  kill    = $%02X (HereAssert=%d DecExcept=%d Force=%d)\n",
 	        x->kill,
