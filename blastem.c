@@ -526,12 +526,14 @@ int main(int argc, char ** argv)
 	}
 	// GUI-subsystem (-mwindows) builds have no console; route stderr to a per-instance
 	// logfile next to the exe in release mode (so crashes are diagnosable) or when
-	// explicitly debugging. Default (non-release): silent.
-	if (xband_release || xband_diag) {
+	// explicitly debugging. Default (non-release): silent. The transient picker
+	// process (argc==1) must NOT reuse the game log names — it would truncate the
+	// log of a game instance that is still running; it only logs in diag mode.
+	if ((xband_release && argc > 1) || xband_diag) {
 		char *dir = get_exe_dir();
 		char logpath[1024];
 		snprintf(logpath, sizeof(logpath), "%s/blastem%s.log", dir ? dir : ".",
-			xband_second ? "2" : "");
+			argc > 1 ? (xband_second ? "2" : "") : "-picker");
 		freopen(logpath, "w", stderr);
 	}
 	// Phase-1 hook: optionally spawn the Go daemon ourselves, hidden. The picker

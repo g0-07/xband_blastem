@@ -478,6 +478,10 @@ static void update_kill(genesis_context *gen, uint8_t value)
 			enbl_h, (enbl_h & 0x80) ? 1 : 0,
 			m->last_prefetch_address,
 			m->aregs[0], m->aregs[7]);
+		// Verbose part (register file + stack/vector dumps) only under
+		// XBAND_FRED_TRACE — it ran on every game-start handover and put
+		// ~350 lines per session into the release logs.
+		if (fred_trace_active()) {
 		fprintf(stderr,
 			"[xband-kill]   D0=$%08X D1=$%08X D2=$%08X D3=$%08X\n"
 			"[xband-kill]   D4=$%08X D5=$%08X D6=$%08X D7=$%08X\n",
@@ -537,6 +541,7 @@ static void update_kill(genesis_context *gen, uint8_t value)
 			fprintf(stderr, "[xband-kill]   magicAddr (ss[$FE..$101]) = $%02X%02X $%02X%02X\n",
 				ss[0xFE ^ 1], ss[0xFF ^ 1], ss[0x100 ^ 1], ss[0x101 ^ 1]);
 		}
+		} // fred_trace_active
 		fflush(stderr);
 	}
 	// NOTE: no recompute/invalidate here — kill.kHereAssert is only the
