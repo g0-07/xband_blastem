@@ -266,7 +266,18 @@ static void xband_recompute_mempointers(genesis_context *gen)
 		}
 	} else if (x->control & BIT_ROM_HI) {
 		// Post-init (XBAND-OS) mode.
-		gen->m68k->mem_pointers[0] = (uint16_t *)gen->save_storage;
+		// The patch-vector injection is a BUS property: FRED overrides the
+		// data word on EVERY read of a match address regardless of the
+		// current mapping. With vectors armed, low reads must therefore go
+		// through xband_read_w (central xband_patch_lookup) — a flat
+		// save_storage pointer bypasses it. SSF2's myentry reads the hook
+		// number back from the faulting address while in the HERE context;
+		// without the injection it dispatched on patch-image bytes, v002
+		// (checksum skip) never ran, and the game's checksum failed on our
+		// overlay words → orange hang.
+		uint16_t vec_en = x->regs[KENBLL_OFF] |
+			((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
+		gen->m68k->mem_pointers[0] = vec_en ? NULL : (uint16_t *)gen->save_storage;
 		gen->m68k->mem_pointers[1] = NULL;
 		gen->m68k->mem_pointers[2] = gen->cart;
 		gen->m68k->mem_pointers[3] = x->cart_space - 0x100000;
@@ -1471,11 +1482,14 @@ static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 				m68k_invalidate_code_range(m68k, 0, 0x3BC000);
 			}
 			// Keep the game_cart TRAP overlays in sync with the slot
-			// addresses, enable masks and vtable pointer.
+			// addresses, enable masks and vtable pointer — and retoggle the
+			// OS-mode low flat pointer (vec_en gates it: armed vectors force
+			// the function path so the central patch_lookup injection fires).
 			if (old != value && (offset < 44 ||
 			                     offset == KENBLL_OFF || offset == KENBLH_OFF ||
 			                     offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF)) {
 				xband_sync_patch_overlays(gen);
+				xband_recompute_mempointers(gen);
 			}
 			if (patch_trace_active() && (patch_changed || vtable_changed)) {
 				if (offset < 44) {
