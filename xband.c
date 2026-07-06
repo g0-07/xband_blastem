@@ -1742,6 +1742,14 @@ static uint16_t xband_reg_read_w(uint32_t address, void *context)
 	return value;
 }
 
+/* Resolve the 68k work RAM for the trap-zone dump in m68k_core.c (which
+ * can't see genesis_context). */
+void *xband_zone_work_ram(m68k_context *context)
+{
+	genesis_context *gen = context ? context->system : NULL;
+	return gen ? gen->work_ram : NULL;
+}
+
 /* Dump full FRED state to stderr. Called from m68k_out_of_bounds_execution
  * just before fatal_error so the next "execute at unmapped address" crash
  * leaves a complete diagnostic in the log: which control bits were set,

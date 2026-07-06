@@ -2451,6 +2451,9 @@ static void xb_launch_selected(void)
 	// garbage / XBAND-OS leftovers). SSF2's early-VBL guard ($A5FA) depends on
 	// it — see genesis.c ram-init.
 	putenv("XBAND_RAM_INIT_RANDOM=1");
+	// TEMP diagnostic (SSF2 campaign): dump regs+stack at first translation
+	// inside the wild-jump death zone. Remove once the culprit is found.
+	putenv("XBAND_TRAP_ZONE=33F00,34100");
 	if (xb_slot == 0) {
 		putenv("XBAND_SYNC_LISTEN=5900");
 	} else {

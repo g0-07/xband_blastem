@@ -713,11 +713,58 @@ uint32_t get_instruction_start(m68k_options *opts, uint32_t address)
 uint64_t m68k_stat_translations;
 uint64_t m68k_stat_invalidations;
 
+// One-shot wild-jump trap: first translation inside the SSF2 death zone
+// dumps registers + stack — catches the culprit return address at ENTRY
+// instead of after garbage execution. Zone set via XBAND_TRAP_ZONE=lo,hi.
+static void xband_trap_zone_check(m68k_context *context, uint32_t address)
+{
+	static uint32_t zone_lo = 1, zone_hi = 0; // disabled until parsed
+	static int parsed, fired;
+	if (!parsed) {
+		parsed = 1;
+		const char *e = getenv("XBAND_TRAP_ZONE");
+		if (e) {
+			unsigned lo, hi;
+			if (sscanf(e, "%x,%x", &lo, &hi) == 2) {
+				zone_lo = lo;
+				zone_hi = hi;
+			}
+		}
+	}
+	if (fired || address < zone_lo || address >= zone_hi) {
+		return;
+	}
+	fired = 1;
+	fprintf(stderr, "[xband-zone] FIRST translation at $%06X\n", address);
+	fprintf(stderr, "  Dn:");
+	for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->dregs[i]);
+	fprintf(stderr, "\n  An:");
+	for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->aregs[i]);
+	fprintf(stderr, "\n  last_pf=$%06X\n", context->last_prefetch_address);
+	uint32_t a7 = context->aregs[7];
+	if (context->mem_pointers[0] || 1) {
+		// stack lives in work ram; resolve via the genesis context
+		extern void *xband_zone_work_ram(m68k_context *context);
+		uint8_t *wr = xband_zone_work_ram(context);
+		if (wr && (a7 & 0xFF0000) == 0xFF0000) {
+			fprintf(stderr, "  stack @A7..A7+40:");
+			for (int i = 0; i < 40; i += 2) {
+				uint32_t off = (a7 + i) & 0xFFFF;
+				if (i % 16 == 0) fprintf(stderr, "\n   +%02d:", i);
+				fprintf(stderr, " %02X%02X", wr[off ^ 1], wr[(off + 1) ^ 1]);
+			}
+			fprintf(stderr, "\n");
+		}
+	}
+	fflush(stderr);
+}
+
 static void map_native_address(m68k_context * context, uint32_t address, code_ptr native_addr, uint8_t size, uint8_t native_size)
 {
 	m68k_options * opts = context->options;
 	native_map_slot * native_code_map = opts->gen.native_code_map;
 	m68k_stat_translations++;
+	xband_trap_zone_check(context, address);
 	uint32_t meta_off;
 	memmap_chunk const *mem_chunk = find_map_chunk(address, &opts->gen, MMAP_CODE, &meta_off);
 	if (mem_chunk) {
