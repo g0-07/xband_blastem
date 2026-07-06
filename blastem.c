@@ -531,9 +531,14 @@ int main(int argc, char ** argv)
 	// log of a game instance that is still running; it only logs in diag mode.
 	if ((xband_release && argc > 1) || xband_diag) {
 		char *dir = get_exe_dir();
-		char logpath[1024];
+		char logpath[1024], prevpath[1024];
 		snprintf(logpath, sizeof(logpath), "%s/blastem%s.log", dir ? dir : ".",
 			argc > 1 ? (xband_second ? "2" : "") : "-picker");
+		// Keep one generation of history — a later run must not destroy the
+		// evidence of the previous one (diagnostic sessions).
+		snprintf(prevpath, sizeof(prevpath), "%s.prev", logpath);
+		remove(prevpath);
+		rename(logpath, prevpath);
 		freopen(logpath, "w", stderr);
 	}
 	// Phase-1 hook: optionally spawn the Go daemon ourselves, hidden. The picker

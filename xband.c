@@ -1808,6 +1808,32 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 			return get_native_address_trans(zgen->m68k, 0x3C0000 | zaddr);
 		}
 	}
+	// HIGH+HIGH alias wrap ($780000-$7BFFFF): mapgame's "come back high" trick
+	// does `addi.l #myrambase,(a7)` assuming it was CALLED from the low SRAM
+	// alias. Our zpexec redirect above biases dispatched patch code to the
+	// $3C0000 alias, so SSF2's pc-relative call chain enters mapgame high and
+	// the adjusted return/pea targets land at $3C0xxx + $3C0000 = $78xxxx —
+	// the RTE then executes there. Fold the double-high address back into the
+	// $3C0000 window: for any entry alias this converges on exactly the
+	// target a low-entered mapgame would produce. (MK2 never hits this — its
+	// flow migrates low before mapgame; nothing legitimate executes at
+	// $780000+ on a stock Genesis.)
+	{
+		genesis_context *wgen = fault_gen;
+		uint32_t waddr = fault_addr & 0xFFFFFF;
+		if (wgen->extra && wgen->m68k && waddr >= 0x780000 && waddr < 0x7C0000) {
+			uint32_t target = waddr - 0x3C0000;
+			static int wrap_log_count = 0;
+			if (wrap_log_count < 8) {
+				wrap_log_count++;
+				fprintf(stderr, "[xband-zpexec] execute at $%06X → alias-fold to $%06X  (from pc=$%06X)\n",
+					waddr, target, wgen->m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+			wgen->m68k->last_prefetch_address = target;
+			return get_native_address_trans(wgen->m68k, target);
+		}
+	}
 	// Limit recovery iterations — if the patch's universal handler at $0DBC
 	// RTE's back to the fault address (because it doesn't ADDQ #$8, A7
 	// to skip the 8 extra bytes of the 68000 short-form bus-error frame),

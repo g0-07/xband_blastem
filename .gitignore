@@ -8,5 +8,5 @@ nuklear_ui/*.o
 release/
 xband-daemon*.yaml
 xband-daemon*.log
-blastem.log
-blastem2.log
+blastem*.log
+blastem*.log.prev
