@@ -1243,6 +1243,12 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		if (xband_safe_rom_hit(x, address)) {
 			// XBAND ROM overlaid on the cart bus; offset = address within
 			// the 512 KB-aligned window (chunk[4]'s mask semantics).
+			static int srw_log = 0;
+			if (srw_log < 8) {
+				srw_log++;
+				fprintf(stderr, "[xband-srom] game-time window hit @$%06X (pc=$%06X)\n",
+					address, m68k->last_prefetch_address);
+			}
 			return x->cart_space[(address & 0x7FFFF) >> 1];
 		}
 		return x->game_cart[(xband_game_addr(x, address) & x->game_cart_mask) >> 1];
@@ -1629,7 +1635,7 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 			// return through goaway1 and strand the box in HERE.
 			uint8_t sb = (x->here_depth >= 2 ? 0x80 : 0x00) | (x->here_depth & 7);
 			static int sb_log = 0;
-			if (sb_log < 10) {
+			if (sb_log < 40) {
 				sb_log++;
 				fprintf(stderr, "[xband-fred] statusbits read -> $%02X (kill=$%02X pc=$%06X)\n",
 					sb, x->kill, m68k->last_prefetch_address);
