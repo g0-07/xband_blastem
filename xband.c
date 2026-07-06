@@ -1266,21 +1266,71 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			// Dump the freshly pushed exception frame (16 bytes at SSP):
 			// group-0 faults (bus/address error) prepend FC+fault-addr+IR
 			// before SR/PC — enough to recover the return PC and fault site.
+			// Beyond the first-8 dumps, keep a ring of the last 16 pushed
+			// frames (vec#, A7, SR, PC, last_pf) — dumped when a pushed PC
+			// lands in XBAND_TRAP_ZONE, i.e. the moment the wild PC enters
+			// the frame, while last_pf still names the interrupted block.
 			{
 				static int frame_log = 0;
+				static struct { uint8_t vec; uint32_t a7, pc, lpf; uint16_t sr; } ring[16];
+				static unsigned ring_n;
+				static uint32_t zlo = 1, zhi = 0;
+				static int zparsed;
 				uint32_t a7 = m68k->aregs[7];
-				if (frame_log < 8 && gen->work_ram && (a7 & 0xFF0000) == 0xFF0000) {
-					frame_log++;
+				if (gen->work_ram && (a7 & 0xFF0000) == 0xFF0000) {
 					uint8_t *wr = (uint8_t *)gen->work_ram;
-					char buf[64];
-					int n = 0;
-					for (int i = 0; i < 16 && n < (int)sizeof(buf) - 4; i += 2) {
-						uint32_t off = (a7 + i) & 0xFFFF;
-						n += snprintf(buf + n, sizeof(buf) - n, "%02X%02X ",
-							wr[off ^ 1], wr[(off + 1) ^ 1]);
+					#define STK_W(i) ((uint16_t)((wr[((a7+(i)) & 0xFFFF) ^ 1] << 8) | wr[((a7+(i)+1) & 0xFFFF) ^ 1]))
+					uint16_t sr = STK_W(0);
+					uint32_t pc = ((uint32_t)STK_W(2) << 16) | STK_W(4);
+					#undef STK_W
+					unsigned slot = ring_n++ & 15;
+					ring[slot].vec = (uint8_t)(address >> 2);
+					ring[slot].a7 = a7;
+					ring[slot].sr = sr;
+					ring[slot].pc = pc;
+					ring[slot].lpf = m68k->last_prefetch_address;
+					if (!zparsed) {
+						zparsed = 1;
+						const char *e = getenv("XBAND_TRAP_ZONE");
+						unsigned lo, hi;
+						if (e && sscanf(e, "%x,%x", &lo, &hi) == 2) {
+							zlo = lo;
+							zhi = hi;
+						}
 					}
-					fprintf(stderr, "[xband-frame] vec#%u A7=$%06X: %s\n",
-						(unsigned)(address >> 2), a7, buf);
+					if (frame_log < 8) {
+						frame_log++;
+						char buf[64];
+						int n = 0;
+						for (int i = 0; i < 16 && n < (int)sizeof(buf) - 4; i += 2) {
+							uint32_t off = (a7 + i) & 0xFFFF;
+							n += snprintf(buf + n, sizeof(buf) - n, "%02X%02X ",
+								wr[off ^ 1], wr[(off + 1) ^ 1]);
+						}
+						fprintf(stderr, "[xband-frame] vec#%u A7=$%06X: %s\n",
+							(unsigned)(address >> 2), a7, buf);
+					}
+					// A PC inside the death zone was just PUSHED: the wild
+					// jump happened in the block last_pf points at. Dump the
+					// whole recent-frame ring once — the healthy frames
+					// before it show where execution was supposed to be.
+					static int zone_dumped;
+					if (!zone_dumped && pc >= zlo && pc < zhi) {
+						zone_dumped = 1;
+						fprintf(stderr, "[xband-push] vec#%u PUSHED zone PC=$%06X sr=$%04X a7=$%06X last_pf=$%06X\n",
+							(unsigned)(address >> 2), pc, sr, a7,
+							m68k->last_prefetch_address);
+						fprintf(stderr, "[xband-push] last %u frames (oldest first):\n",
+							ring_n < 16 ? ring_n : 16);
+						unsigned cnt = ring_n < 16 ? ring_n : 16;
+						for (unsigned k = 0; k < cnt; k++) {
+							unsigned idx = (ring_n - cnt + k) & 15;
+							fprintf(stderr, "  vec#%-2u sr=$%04X pc=$%06X a7=$%06X lpf=$%06X\n",
+								ring[idx].vec, ring[idx].sr, ring[idx].pc,
+								ring[idx].a7, ring[idx].lpf);
+						}
+						fflush(stderr);
+					}
 				}
 			}
 			xband_set_here_latch(gen, HERE_EXCEPTION_PUSH, why);

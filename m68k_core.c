@@ -747,10 +747,12 @@ static void xband_trap_zone_check(m68k_context *context, uint32_t address)
 		extern void *xband_zone_work_ram(m68k_context *context);
 		uint8_t *wr = xband_zone_work_ram(context);
 		if (wr && (a7 & 0xFF0000) == 0xFF0000) {
-			fprintf(stderr, "  stack @A7..A7+40:");
-			for (int i = 0; i < 40; i += 2) {
+			// Start at A7-16: an RTE that just popped a frame leaves its
+			// SR/PC bytes intact below A7 — shows what was popped.
+			fprintf(stderr, "  stack @A7-16..A7+40:");
+			for (int i = -16; i < 40; i += 2) {
 				uint32_t off = (a7 + i) & 0xFFFF;
-				if (i % 16 == 0) fprintf(stderr, "\n   +%02d:", i);
+				if (i % 16 == 0) fprintf(stderr, "\n   %+3d:", i);
 				fprintf(stderr, " %02X%02X", wr[off ^ 1], wr[(off + 1) ^ 1]);
 			}
 			fprintf(stderr, "\n");
