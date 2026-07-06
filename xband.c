@@ -1903,7 +1903,12 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 		info.regions = REGION_J|REGION_U|REGION_E;
 	}
 	info.save_size = 64*1024;
-	info.save_buffer = malloc(info.save_size);
+	// MUST be zeroed: with no save file (fresh box) load_save leaves the buffer
+	// untouched. The XBAND OS reads its dispatcher/patch-vector tables straight
+	// out of this SRAM (see xband_patch_replace_word), so malloc garbage means
+	// wild jumps and a host crash on the second (unsaved) instance. Blank (0)
+	// SRAM makes the OS take its "format a fresh box" path instead.
+	info.save_buffer = calloc(info.save_size, 1);
 	info.save_mask = info.save_size-1;
 	info.save_type = RAM_FLAG_BOTH;
 	info.port1_override = info.ext_override = info.mouse_mode = NULL;
