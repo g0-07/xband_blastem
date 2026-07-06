@@ -383,6 +383,21 @@ void reload_media(void)
 	system_request_exit(current_system, 1);
 }
 
+// Set the lock-on cart WITHOUT reloading — for use BEFORE init_system_with_media,
+// so the primary ROM boots with the lock-on already present (matches the CLI -o
+// flow). XBAND needs the game cart present at firmware boot to detect it.
+void set_lockon_media(char *lock_on_path)
+{
+	cart.chain = &lock_on;
+	free(lock_on.dir);
+	free(lock_on.name);
+	free(lock_on.extension);
+	lock_on.dir = path_dirname(lock_on_path);
+	lock_on.name = basename_no_extension(lock_on_path);
+	lock_on.extension = path_extension(lock_on_path);
+	lock_on.size = load_rom(lock_on_path, &lock_on.buffer, NULL);
+}
+
 void lockon_media(char *lock_on_path)
 {
 	reload_media();

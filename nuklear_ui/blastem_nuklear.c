@@ -2453,8 +2453,10 @@ static void xb_launch_selected(void)
 	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
 	char *game = xb_exe_path(gamerel);
 	free(gamerel);
+	/* lock on the game BEFORE init so the firmware boots with the cart present
+	 * (matches the CLI `-o GAME FREDSERIAL` flow; XBAND detects the cart at boot) */
+	set_lockon_media(game);
 	init_system_with_media(fw, SYSTEM_UNKNOWN);
-	lockon_media(game);
 	free(fw);
 	free(game);
 	clear_view_stack();
