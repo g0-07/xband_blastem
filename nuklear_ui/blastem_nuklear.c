@@ -20,6 +20,7 @@
 #include "../png.h"
 #include "../controller_info.h"
 #include "../bindings.h"
+#include "../xband_launch.h"
 
 static struct nk_context *context;
 static struct rawfb_context *fb_context;
@@ -2366,6 +2367,143 @@ ui_image *load_ui_image(char *name)
 	}
 }
 
+/* ==== XBAND release: curated game picker ================================== */
+
+#define XBAND_MAX_GAMES 64
+static char *xb_game_file[XBAND_MAX_GAMES];   /* rom filename inside roms/ */
+static char *xb_game_title[XBAND_MAX_GAMES];  /* display title */
+static int   xb_num_games = -1;               /* -1 = not yet loaded */
+static int   xb_sel_game = 0;
+static int   xb_slot = 0;                     /* 0 = Player 1, 1 = Player 2 */
+static char  xb_server[128];
+static uint8_t xb_server_init;
+
+static char *xb_exe_path(const char *rel)      /* rel begins with PATH_SEP */
+{
+	char *dir = get_exe_dir();
+	return alloc_concat(dir ? dir : ".", rel);
+}
+
+static void xb_load_games(void)
+{
+	xb_num_games = 0;
+	char *path = xb_exe_path(PATH_SEP "roms" PATH_SEP "games.txt");
+	FILE *f = fopen(path, "r");
+	free(path);
+	if (!f) return;
+	char line[512];
+	/* format per line: <romfile><TAB or |><Display Title>; # and blank skipped */
+	while (xb_num_games < XBAND_MAX_GAMES && fgets(line, sizeof(line), f)) {
+		char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
+		if (line[0] == 0 || line[0] == '#') continue;
+		char *sep = strpbrk(line, "\t|");
+		char *title;
+		if (sep) { *sep = 0; title = sep + 1; while (*title == ' ' || *title == '\t') title++; }
+		else title = line;
+		char *file = line; while (*file == ' ') file++;
+		if (!*file) continue;
+		xb_game_file[xb_num_games] = strdup(file);
+		xb_game_title[xb_num_games] = strdup(*title ? title : file);
+		xb_num_games++;
+	}
+	fclose(f);
+}
+
+/* true if this is an XBAND release layout (roms/games.txt bundled next to exe) */
+static int xband_release_mode(void)
+{
+	if (xb_num_games < 0) xb_load_games();
+	return xb_num_games > 0;
+}
+
+static void xb_launch_selected(void)
+{
+	char slotc = '1' + xb_slot;
+	int uart_port = 5800 + xb_slot;
+
+	config_dirty = 1;
+	config = tern_insert_path(config, "xband\0server\0", (tern_val){.ptrval = strdup(xb_server)}, TVAL_PTR);
+	char portbuf[8];
+	snprintf(portbuf, sizeof(portbuf), "%d", uart_port);
+	config = tern_insert_path(config, "system\0xband_tcp_port\0", (tern_val){.ptrval = strdup(portbuf)}, TVAL_PTR);
+	/* per-instance SRAM dir -> per-instance BoxSerial; two instances don't collide */
+	char sp[64];
+	snprintf(sp, sizeof(sp), "$USERDATA/blastem/xband-slot%c/$ROMNAME", slotc);
+	config = tern_insert_path(config, "ui\0save_path\0", (tern_val){.ptrval = strdup(sp)}, TVAL_PTR);
+
+	/* spawn the Go daemon hidden, pointed at the entered server */
+	char *daemon = xb_exe_path(PATH_SEP "xband-bridge"
+#ifdef _WIN32
+		".exe"
+#endif
+	);
+	char cfgname[64];
+	snprintf(cfgname, sizeof(cfgname), PATH_SEP "xband-daemon-slot%c.yaml", slotc);
+	char *cfg = xb_exe_path(cfgname);
+	if (!xband_write_daemon_config(cfg, xb_server, uart_port)) {
+		static uint8_t registered;
+		xband_launch_daemon(daemon, cfg);
+		if (!registered) { atexit(xband_launch_shutdown); registered = 1; }
+	}
+	free(daemon);
+	free(cfg);
+
+	/* boot FredSerial firmware, then lock on the chosen game */
+	char *fw = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
+	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
+	char *game = xb_exe_path(gamerel);
+	free(gamerel);
+	init_system_with_media(fw, SYSTEM_UNKNOWN);
+	lockon_media(game);
+	free(fw);
+	free(game);
+	clear_view_stack();
+	show_play_view();
+}
+
+void view_xband_home(struct nk_context *context)
+{
+	if (!xb_server_init) {
+		char *s = tern_find_path_default(config, "xband\0server\0",
+			(tern_val){.ptrval = "127.0.0.1:57676"}, TVAL_PTR).ptrval;
+		strncpy(xb_server, s, sizeof(xb_server) - 1);
+		xb_server_init = 1;
+	}
+	uint32_t width = render_width();
+	uint32_t height = render_height();
+	if (nk_begin(context, "XBAND", nk_rect(0, 0, width, height), 0)) {
+		nk_layout_row_dynamic(context, context->style.font->height * 1.5f, 1);
+		nk_label(context, "X B A N D  -  Select a game", NK_TEXT_CENTERED);
+
+		nk_layout_row_static(context, height - context->style.font->height * 9, width - 60, 1);
+		if (nk_group_begin(context, "Games", NK_WINDOW_BORDER)) {
+			nk_layout_row_static(context, context->style.font->height * 1.5f, width - 100, 1);
+			for (int i = 0; i < xb_num_games; i++) {
+				int selected = (i == xb_sel_game);
+				nk_selectable_label(context, xb_game_title[i], NK_TEXT_ALIGN_LEFT, &selected);
+				if (selected) xb_sel_game = i;
+			}
+			nk_group_end(context);
+		}
+
+		nk_layout_row_dynamic(context, context->style.font->height * 1.75f, 2);
+		nk_label(context, "Server:", NK_TEXT_LEFT);
+		uint32_t slen = strlen(xb_server);
+		nk_edit_string(context, NK_EDIT_SIMPLE, xb_server, &slen, sizeof(xb_server) - 1, nk_filter_ascii);
+		xb_server[slen] = 0;
+
+		nk_layout_row_dynamic(context, context->style.font->height * 1.75f, 2);
+		if (nk_option_label(context, "Player 1", xb_slot == 0)) xb_slot = 0;
+		if (nk_option_label(context, "Player 2", xb_slot == 1)) xb_slot = 1;
+
+		nk_layout_row_dynamic(context, context->style.font->height * 2, 1);
+		if (nk_button_label(context, "Play") && xb_num_games > 0) {
+			xb_launch_selected();
+		}
+		nk_end(context);
+	}
+}
+
 void blastem_nuklear_init(uint8_t file_loaded)
 {
 	context = nk_sdl_init(render_get_window());
@@ -2391,6 +2529,10 @@ void blastem_nuklear_init(uint8_t file_loaded)
 	
 	if (file_loaded) {
 		current_view = view_play;
+	} else if (xband_release_mode()) {
+		/* XBAND release layout (roms/games.txt bundled): curated game picker */
+		current_view = view_xband_home;
+		set_content_binding_state(0);
 	} else {
 		current_view = view_menu;
 		set_content_binding_state(0);
