@@ -1272,8 +1272,6 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			// the frame, while last_pf still names the interrupted block.
 			{
 				static int frame_log = 0;
-				static struct { uint8_t vec; uint32_t a7, pc, lpf; uint16_t sr; } ring[16];
-				static unsigned ring_n;
 				static uint32_t zlo = 1, zhi = 0;
 				static int zparsed;
 				uint32_t a7 = m68k->aregs[7];
@@ -1283,12 +1281,12 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 					uint16_t sr = STK_W(0);
 					uint32_t pc = ((uint32_t)STK_W(2) << 16) | STK_W(4);
 					#undef STK_W
-					unsigned slot = ring_n++ & 15;
-					ring[slot].vec = (uint8_t)(address >> 2);
-					ring[slot].a7 = a7;
-					ring[slot].sr = sr;
-					ring[slot].pc = pc;
-					ring[slot].lpf = m68k->last_prefetch_address;
+					unsigned slot = x->push_ring_n++ & 15;
+					x->push_ring[slot].vec = (uint8_t)(address >> 2);
+					x->push_ring[slot].a7 = a7;
+					x->push_ring[slot].sr = sr;
+					x->push_ring[slot].pc = pc;
+					x->push_ring[slot].lpf = m68k->last_prefetch_address;
 					if (!zparsed) {
 						zparsed = 1;
 						const char *e = getenv("XBAND_TRAP_ZONE");
@@ -1300,34 +1298,25 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 					}
 					if (frame_log < 8) {
 						frame_log++;
-						char buf[64];
-						int n = 0;
-						for (int i = 0; i < 16 && n < (int)sizeof(buf) - 4; i += 2) {
-							uint32_t off = (a7 + i) & 0xFFFF;
-							n += snprintf(buf + n, sizeof(buf) - n, "%02X%02X ",
-								wr[off ^ 1], wr[(off + 1) ^ 1]);
-						}
-						fprintf(stderr, "[xband-frame] vec#%u A7=$%06X: %s\n",
-							(unsigned)(address >> 2), a7, buf);
+						fprintf(stderr, "[xband-frame] vec#%u A7=$%06X sr=$%04X PC=$%06X lpf=$%06X\n",
+							(unsigned)(address >> 2), a7, sr, pc,
+							m68k->last_prefetch_address);
 					}
-					// A PC inside the death zone was just PUSHED: the wild
-					// jump happened in the block last_pf points at. Dump the
-					// whole recent-frame ring once — the healthy frames
-					// before it show where execution was supposed to be.
+					// A PC inside the death zone was just PUSHED. Dump the
+					// ring once — a clean PC here with a corrupt one later
+					// means the scheduler save/comein shuffle mangled it.
 					static int zone_dumped;
 					if (!zone_dumped && pc >= zlo && pc < zhi) {
 						zone_dumped = 1;
-						fprintf(stderr, "[xband-push] vec#%u PUSHED zone PC=$%06X sr=$%04X a7=$%06X last_pf=$%06X\n",
+						fprintf(stderr, "[xband-push] vec#%u PUSHED zone PC=$%06X sr=$%04X a7=$%06X lpf=$%06X\n",
 							(unsigned)(address >> 2), pc, sr, a7,
 							m68k->last_prefetch_address);
-						fprintf(stderr, "[xband-push] last %u frames (oldest first):\n",
-							ring_n < 16 ? ring_n : 16);
-						unsigned cnt = ring_n < 16 ? ring_n : 16;
+						unsigned cnt = x->push_ring_n < 16 ? x->push_ring_n : 16;
 						for (unsigned k = 0; k < cnt; k++) {
-							unsigned idx = (ring_n - cnt + k) & 15;
+							unsigned idx = (x->push_ring_n - cnt + k) & 15;
 							fprintf(stderr, "  vec#%-2u sr=$%04X pc=$%06X a7=$%06X lpf=$%06X\n",
-								ring[idx].vec, ring[idx].sr, ring[idx].pc,
-								ring[idx].a7, ring[idx].lpf);
+								x->push_ring[idx].vec, x->push_ring[idx].sr, x->push_ring[idx].pc,
+								x->push_ring[idx].a7, x->push_ring[idx].lpf);
 						}
 						fflush(stderr);
 					}
@@ -1917,6 +1906,28 @@ void xband_dump_state(uint32_t fault_addr)
 			fprintf(stderr, " %02X%02X", wr[off ^ 1], wr[(off + 1) ^ 1]);
 		}
 		fprintf(stderr, "\n");
+		// SSF2 task scheduler: current TCB ($BD6C), scheduler SP ($BD6E),
+		// and the TCB array at $BD70 (per task: status.b,taskid.b,SR.w,
+		// PC.l,USP.l). The resume path ($3E48/$3E56) RTEs to TCB+4 — a
+		// corrupt high word there is the wild-jump source. Dump all slots.
+		#define ZW(a) ((uint16_t)((wr[((a) & 0xFFFF) ^ 1] << 8) | wr[(((a) + 1) & 0xFFFF) ^ 1]))
+		fprintf(stderr, "  $BD6C(cur)=$%04X $BD6E(schedSP)=$%04X\n", ZW(0xBD6C), ZW(0xBD6E));
+		for (int t = 0; t < 8; t++) {
+			uint32_t b = 0xBD70 + t * 16;
+			uint32_t pc = ((uint32_t)ZW(b + 4) << 16) | ZW(b + 6);
+			fprintf(stderr, "  TCB%d @%04X: st=%04X sr=%04X PC=$%06X usp=%04X%04X\n",
+				t, b, ZW(b), ZW(b + 2), pc, ZW(b + 8), ZW(b + 10));
+		}
+		#undef ZW
+		// Last pushed exception frames — the wild-jump PC's provenance.
+		unsigned cnt = x->push_ring_n < 16 ? x->push_ring_n : 16;
+		fprintf(stderr, "  last %u pushed frames (oldest first):\n", cnt);
+		for (unsigned k = 0; k < cnt; k++) {
+			unsigned idx = (x->push_ring_n - cnt + k) & 15;
+			fprintf(stderr, "    vec#%-2u sr=$%04X PC=$%06X a7=$%06X lpf=$%06X\n",
+				x->push_ring[idx].vec, x->push_ring[idx].sr, x->push_ring[idx].pc,
+				x->push_ring[idx].a7, x->push_ring[idx].lpf);
+		}
 	}
 	fprintf(stderr, "  control = %s\n", ctl);
 	fprintf(stderr, "  kill    = $%02X (HereAssert=%d DecExcept=%d Force=%d)\n",

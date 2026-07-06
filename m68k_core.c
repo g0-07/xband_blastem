@@ -756,6 +756,20 @@ static void xband_trap_zone_check(m68k_context *context, uint32_t address)
 				fprintf(stderr, " %02X%02X", wr[off ^ 1], wr[(off + 1) ^ 1]);
 			}
 			fprintf(stderr, "\n");
+			// SSF2 task scheduler state: current TCB ptr ($BD6C), scheduler
+			// SP ($BD6E), and the TCB array at $BD70 (8 x 16 bytes:
+			// status,cnt,SR,PC.l,USP.l). The resume path RTEs to PC at +4 —
+			// this shows which task carries the wild PC.
+			#define ZW(a) ((uint16_t)((wr[((a) & 0xFFFF) ^ 1] << 8) | wr[(((a) + 1) & 0xFFFF) ^ 1]))
+			fprintf(stderr, "  $BD6C(cur TCB)=$%04X  $BD6E(sched SP)=$%04X\n",
+				ZW(0xBD6C), ZW(0xBD6E));
+			for (int t = 0; t < 8; t++) {
+				uint32_t b = 0xBD70 + t * 16;
+				fprintf(stderr, "  TCB%d @%04X: st=%04X sr=%04X pc=%04X%04X usp=%04X%04X | %04X %04X\n",
+					t, b, ZW(b), ZW(b + 2), ZW(b + 4), ZW(b + 6),
+					ZW(b + 8), ZW(b + 10), ZW(b + 12), ZW(b + 14));
+			}
+			#undef ZW
 		}
 	}
 	fflush(stderr);

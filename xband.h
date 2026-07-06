@@ -110,6 +110,13 @@ typedef struct {
 	                                 // banking changed since
 	uint16_t overlay_orig[11];
 	uint8_t  overlay_active[11];
+	// Diagnostic ring of the last pushed exception frames (vec, SR, PC, A7,
+	// last_prefetch). Dumped by xband_dump_state on a fatal so the wild-jump
+	// origin is visible: if a TRAP push already carries a corrupt-high-word
+	// PC the fault is upstream; if clean, comein/goaway or the scheduler
+	// save ($3EBE) mangled it afterwards.
+	struct { uint8_t vec; uint16_t sr; uint32_t pc, a7, lpf; } push_ring[16];
+	unsigned push_ring_n;
 } xband;
 
 uint8_t xband_detect(uint8_t *rom, uint32_t rom_size);
