@@ -244,17 +244,11 @@ static void xband_recompute_mempointers(genesis_context *gen)
 	// `jmp magicAddr.w` RTE.
 	int game_time = !x->here_latch && x->game_cart;
 	if (game_time) {
-		// Non-standard safe-ROM window (below the static $300000 chunk[4],
-		// e.g. SSF2/Shell's $180000): reads inside it must return XBAND ROM,
-		// which the flat game_cart pointers can't express — force the
-		// function path so xband_read_* applies the window.
-		uint32_t srb = (uint32_t)x->regs[0x74] << 14;
-		int nonstd_srom = (x->control & 0x02) && x->regs[0x74] && srb < 0x300000;
-		if (x->ssf2_banking || nonstd_srom) {
-			// Banked cart and/or overlaid window: only window 0 ($0-$7FFFF)
-			// is a stable flat mapping — chunk[0] ($200-$10000) lies inside
-			// it. Everything above goes through the xband_read_* function
-			// path (FUNC_NULL) with bank/window translation.
+		if (x->ssf2_banking) {
+			// Banked cart: only window 0 ($0-$7FFFF) is a stable flat
+			// mapping — chunk[0] ($200-$10000) lies inside it. Everything
+			// above goes through the xband_read_* function path (FUNC_NULL)
+			// with bank translation.
 			gen->m68k->mem_pointers[0] = x->game_cart;
 			gen->m68k->mem_pointers[1] = NULL;
 			gen->m68k->mem_pointers[2] = NULL;
@@ -314,23 +308,10 @@ static inline uint32_t xband_game_addr(xband *x, uint32_t address)
 	return ((uint32_t)x->ssf2_banks[(address >> 19) & 7] << 19) | (address & 0x7FFFF);
 }
 
-// FRED safe-ROM window during game-time: kEnSafeRom (ctl bit $02) overlays a
-// kSafeRomBase/Bnd-positioned window (regs $74/$70, 16 KB units) of the XBAND
-// boot ROM over the cart bus. MK2 parks it at $C0/$E0 → $300000-$380000
-// (covered by the static chunk[4]); SSF2 — and the Shell template all later
-// patches derive from — places it at $60/$80 → $180000-$200000 ON TOP of the
-// game-cart range (`myrombase equ $180000` in ssf2.a/shell.a). The patch's
-// ROM-resident routines are called through these addresses right after
-// mapgame, so without this window the box jumps into game data and resets.
-static inline int xband_safe_rom_hit(xband *x, uint32_t address)
-{
-	if (!(x->control & 0x02)) {
-		return 0;
-	}
-	uint32_t base = (uint32_t)x->regs[0x74] << 14;
-	uint32_t bnd  = (uint32_t)x->regs[0x70] << 14;
-	return base < bnd && address >= base && address < bnd;
-}
+// (No game-time safe-ROM windowing: with HERE clear FRED is transparent and
+// the game owns the whole cart bus. The patch's myrombase ($180000 for
+// SSF2/Shell, $300000 for MK2) is only dereferenced from HERE contexts,
+// where the RomHi mapping already serves the XBAND ROM mirror there.)
 
 // Activated by XBAND_FRED_TRACE=1. Logs every kill/control register write and
 // changes to the safe-RAM/safe-ROM/range/transition registers. Used to find
@@ -1222,12 +1203,13 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	// variant covers the chunks whose mem_pointers stay NULL. Note this
 	// uses the LATCH, not kill.kHereAssert (which is only the request —
 	// see xband.h). The zero-page mirror above still wins for $0..$FF.
+	// NOTE: no safe-ROM window here — with the HERE latch clear FRED is fully
+	// transparent and the game owns the whole cart bus (SSF2 keeps its own
+	// bank-3 data at $180000+). The patch's myrombase accesses all happen in
+	// HERE contexts (comein), where the RomHi branch below already serves the
+	// XBAND ROM mirror at those addresses. Overlaying the window here fed the
+	// GAME rom-mirror bytes instead of its data (garbage gfx + exception).
 	if (!x->here_latch && x->game_cart && address < 0x3BC000) {
-		if (xband_safe_rom_hit(x, address)) {
-			// XBAND ROM overlaid on the cart bus; offset = address within
-			// the 512 KB-aligned window (chunk[4]'s mask semantics).
-			return x->cart_space[(address & 0x7FFFF) >> 1];
-		}
 		return x->game_cart[(xband_game_addr(x, address) & x->game_cart_mask) >> 1];
 	}
 	// FORCE_HARD_HERE CheckCart trick (Catapult source GameID.c:228+):
