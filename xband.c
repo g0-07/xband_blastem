@@ -1239,8 +1239,14 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		//            save78) never push
 		//   $80-$BC  TRAP #0-15 vectors (mytrap gates; patches write these
 		//            but never read them as data)
+		// (address & 2) == 0: a vector fetch is a LONG read = two word reads
+		// (e.g. $28 then $2A) — only the 4-aligned first one may push, or
+		// every exception pushes twice. The old !here_latch gate hid this
+		// (the first push set the latch, which then swallowed the second);
+		// without it the depth climbed +2/-1 per call gate ($82/$83/$84
+		// statusbits progression) until the arithmetic broke.
 		uint8_t vec_push = 0;
-		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF]) {
+		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF] && !(address & 2)) {
 			if (address >= 0x08 && address < 0x30) {
 				vec_push = 1;
 			} else if (m68k->int_ack &&
