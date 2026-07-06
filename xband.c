@@ -375,9 +375,10 @@ static void update_control(genesis_context *gen, uint8_t value)
 		x->saw_xband_os = 1;  // sticky — gates the FORCE_HARD_HERE CheckCart trick
 	}
 	// Skip the CheckCart VBL noise — FredSerial flips kRomHi $00<->$04 every
-	// frame, which floods the log. Only log when bits other than RomHi change.
-	// UNGATED — non-RomHi transitions are rare and critical for L5 diagnosis.
-	if (gen->m68k && ((old ^ value) & ~BIT_ROM_HI)) {
+	// frame, which floods the log. Same for kEnFixedInternal ($10): with the
+	// exception depth pushes, comein/goaway toggle ctl $16<->$06 on every
+	// handler entry/exit. Only log when OTHER bits change.
+	if (gen->m68k && ((old ^ value) & ~(uint8_t)(BIT_ROM_HI | 0x10))) {
 		char so[64], sn[64];
 		fred_decode_ctl(old, so, sizeof so);
 		fred_decode_ctl(value, sn, sizeof sn);
@@ -401,8 +402,18 @@ static void update_control(genesis_context *gen, uint8_t value)
 	// instruction stream ("machine freeze" / black-screen regressions).
 	if ((value & 0x10) && !(old & 0x10)) {
 		// Safe-RAM alias may have been populated since the JIT cached
-		// zero-filled translations there during boot — flush it.
-		m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
+		// zero-filled translations there during boot — flush it. But ONLY
+		// when the write comes from outside the window: with the IRQ/TRAP
+		// depth pushes in place, goaway drops ctl to $06 on every handler
+		// exit and comein restores $16 on every entry — and comein itself
+		// executes at $3C0Axx. Flushing here would re-translate the whole
+		// patch window 60+ times per second and clobber the very block
+		// that is executing. Boot/install write ctl from low/OS PCs, which
+		// is the only case the flush was ever needed for.
+		uint32_t wpc = gen->m68k ? gen->m68k->last_prefetch_address : 0;
+		if (wpc < 0x3C0000 || wpc >= 0x400000) {
+			m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
+		}
 	}
 	// Snapshot dump on first kEnFixedInternal transition — kept for
 	// regression diagnostics; tiny overhead since it fires once.
@@ -752,10 +763,19 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 		// the status latch: a ghost push is still game time — the GameTalk
 		// handlers keep reading/sending through the paced game-side paths.
 	}
-	fprintf(stderr, "[xband-here] latch -> %d depth=%d view=%d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
-		new_here, x->here_depth, new_view, why, x->kill, x->control,
-		gen->m68k ? gen->m68k->last_prefetch_address : 0);
-	fflush(stderr);
+	// With the IRQ/TRAP depth pushes, latch 0<->1 flips happen on every VBL
+	// and every trap gate (120+/s). Log the first batch for boot/install
+	// diagnosis, then only the rare view transitions.
+	{
+		static int here_log = 0;
+		if (view_changed || here_log < 60) {
+			here_log++;
+			fprintf(stderr, "[xband-here] latch -> %d depth=%d view=%d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
+				new_here, x->here_depth, new_view, why, x->kill, x->control,
+				gen->m68k ? gen->m68k->last_prefetch_address : 0);
+			fflush(stderr);
+		}
+	}
 	if (view_changed) {
 		x->view_here = new_view;
 		// Pacing + tunnel routing are properties of the game-view phases.
@@ -1195,19 +1215,42 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		if ((address & ~1u) == (trans & ~1u)) {
 			xband_trans_addr_hit(gen, "transAddr data access");
 		}
-		// kDecExcept (kill bit 2): ERROR-exception decode pulls the cart
-		// away. The MK2 patch leaves the error vectors (bus/address/
-		// illegal/…, $08-$2C) on the OS's universal handler $DBC — that
-		// address is save_storage code, only reachable in the XBAND map;
-		// setvector explicitly programs kill=$04 for exactly this. Without
-		// the flip a stray error in game-time fetches $DBC from the GAME
-		// ROM (graphics data) and dies in an exception cascade — the
-		// "machine freeze due to write to address $DFFFFE" crash. IRQ
-		// autovectors ($60+) and TRAPs ($80+) are NOT flipped: the patch
-		// VBL/TRAP handlers live in the always-mapped $3C0000 window and
-		// chain into game code at low addresses (validated working).
-		if (address >= 0x08 && address < 0x30 && !x->here_latch &&
-		    (x->kill & 0x04) && x->regs[KVTABLE_L_OFF]) {
+		// kDecExcept (kill bit 2): EVERY exception vector fetch pushes one
+		// HERE level (depth++). The shell template's comein/goaway pair is
+		// built around exactly that contract: comein records the post-push
+		// depth under its return address, goaway unwinds the difference via
+		// `tst magicAddr` hits, takes goaway1 (stay HERE, kill=$05) when
+		// statusbits bit 7 reports depth>=2, and only drops kEnFixedInternal
+		// (ctl=$06) at depth 1. SSF2's permanently hooked VBL (singlevbl/
+		// real78 -> game RTE at $3E84) died without the IRQ push: a nested
+		// entry saw depth unchanged, took the depth-1 branch, deasserted the
+		// outer handler's context early, and the outer goaway then unwound
+		// 0-1 = 255 magicAddr toggles -> wild RTE into sprite data
+		// ($33F02/$34056 AddrErr, byte-identical on both peers). No
+		// !here_latch gate: pushes must STACK (depth 2 selects goaway1).
+		// Three fetch classes:
+		//   $08-$2F  error vectors + call gates (opts->trap path; MK2 keeps
+		//            these on the OS's universal handler $DBC, only
+		//            reachable in the XBAND map — kill=$04 exists for this)
+		//   $60-$7C  IRQ autovectors — ONLY the real interrupt entry: the
+		//            JIT loads int_ack with the level right before the
+		//            vector read (cleared at the next sync), so data reads
+		//            of the same addresses (GET78, install-time save70/
+		//            save78) never push
+		//   $80-$BC  TRAP #0-15 vectors (mytrap gates; patches write these
+		//            but never read them as data)
+		uint8_t vec_push = 0;
+		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF]) {
+			if (address >= 0x08 && address < 0x30) {
+				vec_push = 1;
+			} else if (m68k->int_ack &&
+			           address == 0x60u + 4u * (uint32_t)(m68k->int_ack & 7u)) {
+				vec_push = 1;
+			} else if (address >= 0x80 && address < 0xC0) {
+				vec_push = 1;
+			}
+		}
+		if (vec_push) {
 			// Vector number in the log: #2 bus error, #3 address error,
 			// #4 illegal, #5 div0, #10 Line-A — tells stray exceptions
 			// (emulation bugs / wild jumps) apart from intended call-gates.
