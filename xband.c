@@ -1123,9 +1123,16 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// patches' `tst magicAddr.w` / GameID.c's "EXTREMELY magic"
 		// `move.w 0x64,d0` trigger. NOT every zero-page access —
 		// mapgame's `tst 0.w` must not flip early.
+		// Byte2 carries the Sega-flag bits in $E0 ($60 = cart-space match, same
+		// encoding as the patch-vector slots) — only bits $1F are address bits
+		// 21:17. Masking with $7F treated SSF2's $60 flag as address bits
+		// (trans became $C000FE), the $FE hit never matched, the latch never
+		// flipped, and the post-RTE code ran in the stale map → exception →
+		// OS crash-swapper → box reset. MK2 never sets these regs (default
+		// $FE path), which is why it was immune.
 		uint32_t trans = ((uint32_t)x->regs[0x38] << 1) |
 		                 ((uint32_t)x->regs[0x39] << 9) |
-		                 ((uint32_t)(x->regs[0x3A] & 0x7F) << 17);
+		                 ((uint32_t)(x->regs[0x3A] & 0x1F) << 17);
 		if (!trans) {
 			trans = 0xFE; // canonical magicAddr when registers unset
 		}
@@ -1795,9 +1802,11 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 			// commit staged registers + transfer the HereAssert request
 			// into the HERE latch, THEN run the RTE from the $3C0000
 			// alias — the pop lands in the freshly flipped map.
+			// $1F not $7F: byte2's $E0 bits are the Sega flags, not address
+			// bits — see the transAddr-read path for the SSF2 failure story.
 			uint32_t ztrans = ((uint32_t)zx->regs[0x38] << 1) |
 			                  ((uint32_t)zx->regs[0x39] << 9) |
-			                  ((uint32_t)(zx->regs[0x3A] & 0x7F) << 17);
+			                  ((uint32_t)(zx->regs[0x3A] & 0x1F) << 17);
 			if (!ztrans) {
 				ztrans = 0xFE; // canonical magicAddr when registers unset
 			}
