@@ -266,6 +266,12 @@ void update_title(char *rom_name)
 static char *get_save_dir(system_media *media)
 {
 	char *savedir_template = tern_find_path(config, "ui\0save_path\0", TVAL_PTR).ptrval;
+	// XBAND release picker relaunches into a fresh CLI process and passes the
+	// per-slot save location via env so each instance keeps its own box SRAM.
+	char *env_savedir = getenv("XBAND_SAVE_DIR");
+	if (env_savedir && *env_savedir) {
+		savedir_template = env_savedir;
+	}
 	if (!savedir_template) {
 		savedir_template = "$USERDATA/blastem/$ROMNAME";
 	}
@@ -541,7 +547,8 @@ int main(int argc, char ** argv)
 			""
 #endif
 		);
-		snprintf(cfg, sizeof(cfg), "%s/xband-daemon.yaml", dir ? dir : ".");
+		// Per-port config name so two concurrent instances don't clobber each other.
+		snprintf(cfg, sizeof(cfg), "%s/xband-daemon-%d.yaml", dir ? dir : ".", uart_port);
 		if (!xband_write_daemon_config(cfg, getenv("XBAND_SERVER"), uart_port)) {
 			xband_launch_daemon(exe, cfg);
 			atexit(xband_launch_shutdown);

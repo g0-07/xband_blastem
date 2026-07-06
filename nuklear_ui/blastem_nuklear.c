@@ -2421,44 +2421,50 @@ static void xb_launch_selected(void)
 	char slotc = '1' + xb_slot;
 	int uart_port = 5800 + xb_slot;
 
+	/* Remember the entered server for next launch. */
 	config_dirty = 1;
 	config = tern_insert_path(config, "xband\0server\0", (tern_val){.ptrval = strdup(xb_server)}, TVAL_PTR);
-	char portbuf[8];
-	snprintf(portbuf, sizeof(portbuf), "%d", uart_port);
-	config = tern_insert_path(config, "system\0xband_tcp_port\0", (tern_val){.ptrval = strdup(portbuf)}, TVAL_PTR);
-	/* per-instance SRAM dir -> per-instance BoxSerial; two instances don't collide */
-	char sp[64];
-	snprintf(sp, sizeof(sp), "$USERDATA/blastem/xband-slot%c/$ROMNAME", slotc);
-	config = tern_insert_path(config, "ui\0save_path\0", (tern_val){.ptrval = strdup(sp)}, TVAL_PTR);
 
-	/* spawn the Go daemon hidden, pointed at the entered server */
-	char *daemon = xb_exe_path(PATH_SEP "xband-bridge"
+	/* Relaunch into a FRESH process via the CLI cold-start path
+	 * (`blastem -o <game> <firmware>`) instead of loading the game here with
+	 * init_system_with_media. The menu's warm-init path corrupts the heap for
+	 * XBAND (crash at connect); the CLI cold-start path is the proven-stable one.
+	 * The child inherits these env vars: UART port, hidden-daemon spawn, server
+	 * address, and the per-slot save dir (its own box SRAM). */
+	static char env_port[32], env_server[192], env_savedir[256];
+	snprintf(env_port, sizeof(env_port), "XBAND_TCP_PORT=%d", uart_port);
+	putenv(env_port);
+	putenv("XBAND_SPAWN_DAEMON=1");
+	snprintf(env_server, sizeof(env_server), "XBAND_SERVER=%s", xb_server);
+	putenv(env_server);
+	snprintf(env_savedir, sizeof(env_savedir),
+		"XBAND_SAVE_DIR=$USERDATA" PATH_SEP "blastem" PATH_SEP "xband-slot%c" PATH_SEP "$ROMNAME", slotc);
+	putenv(env_savedir);
+
+	char *fw   = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
+	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
+	char *game = xb_exe_path(gamerel);
+	free(gamerel);
+	char *exe  = xb_exe_path(PATH_SEP "blastem"
 #ifdef _WIN32
 		".exe"
 #endif
 	);
-	char cfgname[64];
-	snprintf(cfgname, sizeof(cfgname), PATH_SEP "xband-daemon-slot%c.yaml", slotc);
-	char *cfg = xb_exe_path(cfgname);
-	if (!xband_write_daemon_config(cfg, xb_server, uart_port)) {
-		static uint8_t registered;
-		xband_launch_daemon(daemon, cfg);
-		if (!registered) { atexit(xband_launch_shutdown); registered = 1; }
-	}
-	free(daemon);
-	free(cfg);
 
-	/* boot FredSerial firmware, then lock on the chosen game */
-	char *fw = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
-	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
-	char *game = xb_exe_path(gamerel);
+	int rc = xband_relaunch(exe, game, fw);
+	free(fw); free(game); free(exe);
+	if (rc == 0) {
+		/* Hand off to the fresh process. */
+		exit(0);
+	}
+	/* Relaunch failed — fall back to in-process load so the user isn't stuck. */
+	fw   = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
+	gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
+	game = xb_exe_path(gamerel);
 	free(gamerel);
-	/* lock on the game BEFORE init so the firmware boots with the cart present
-	 * (matches the CLI `-o GAME FREDSERIAL` flow; XBAND detects the cart at boot) */
 	set_lockon_media(game);
 	init_system_with_media(fw, SYSTEM_UNKNOWN);
-	free(fw);
-	free(game);
+	free(fw); free(game);
 	clear_view_stack();
 	show_play_view();
 }

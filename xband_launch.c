@@ -98,6 +98,38 @@ int xband_second_instance(void)
 	return (m && GetLastError() == ERROR_ALREADY_EXISTS) ? 1 : 0;
 }
 
+int xband_relaunch(const char *exe_path, const char *game_path, const char *firmware_path)
+{
+	char cmd[2048];
+	snprintf(cmd, sizeof(cmd), "\"%s\" -o \"%s\" \"%s\"", exe_path, game_path, firmware_path);
+
+	STARTUPINFOA si;
+	PROCESS_INFORMATION pi;
+	memset(&si, 0, sizeof(si));
+	si.cb = sizeof(si);
+	memset(&pi, 0, sizeof(pi));
+
+	/* Detached: no job, own process group. Inherits our environment (which the
+	 * picker just populated with XBAND_TCP_PORT / SPAWN_DAEMON / SERVER / SAVE_DIR). */
+	BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE,
+		CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP,
+		NULL, NULL, &si, &pi);
+	if (!ok) {
+		/* CREATE_BREAKAWAY_FROM_JOB fails if we're not in a job that allows it;
+		 * retry without it. */
+		ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE,
+			CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
+	}
+	if (!ok) {
+		fprintf(stderr, "[xband-launch] relaunch failed (%lu): %s\n",
+			(unsigned long)GetLastError(), cmd);
+		return 1;
+	}
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return 0;
+}
+
 #else /* POSIX */
 #include <unistd.h>
 #include <signal.h>
@@ -132,5 +164,19 @@ void xband_launch_shutdown(void)
 int xband_second_instance(void)
 {
 	return 0; /* single-instance audio contention is a Windows-specific concern */
+}
+
+int xband_relaunch(const char *exe_path, const char *game_path, const char *firmware_path)
+{
+	pid_t pid = fork();
+	if (pid < 0) {
+		fprintf(stderr, "[xband-launch] relaunch fork failed\n");
+		return 1;
+	}
+	if (pid == 0) {
+		execl(exe_path, exe_path, "-o", game_path, firmware_path, (char *)NULL);
+		_exit(127);
+	}
+	return 0; /* detached; child inherits our environment */
 }
 #endif

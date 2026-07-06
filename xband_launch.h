@@ -28,6 +28,17 @@ int xband_launch_daemon(const char *exe_path, const char *cfg_path);
 void xband_launch_shutdown(void);
 
 /*
+ * Launch a fresh, detached BlastEm process for the chosen game via the CLI
+ * cold-start path: `exe -o <game> <firmware>`. Detached (not in any job), so it
+ * outlives the caller — the picker relaunches this way and then exits, so the
+ * actual emulation runs the proven-stable cold-start path (the menu warm-init
+ * path corrupts the heap for XBAND). The child inherits the current environment
+ * (XBAND_TCP_PORT / XBAND_SPAWN_DAEMON / XBAND_SERVER / XBAND_SAVE_DIR).
+ * Returns 0 on success.
+ */
+int xband_relaunch(const char *exe_path, const char *game_path, const char *firmware_path);
+
+/*
  * Returns 1 if another XBAND BlastEm instance (same user session) is already
  * running, else 0. Held via a named mutex for the process lifetime. Used to run
  * the second concurrent instance silent (the real Win11 SDL audio driver crashes
