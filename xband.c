@@ -1208,7 +1208,13 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// chain into game code at low addresses (validated working).
 		if (address >= 0x08 && address < 0x30 && !x->here_latch &&
 		    (x->kill & 0x04) && x->regs[KVTABLE_L_OFF]) {
-			xband_set_here_latch(gen, HERE_EXCEPTION_PUSH, "DecExcept error-vector fetch");
+			// Vector number in the log: #2 bus error, #3 address error,
+			// #4 illegal, #5 div0, #10 Line-A — tells stray exceptions
+			// (emulation bugs / wild jumps) apart from intended call-gates.
+			static char why[48];
+			snprintf(why, sizeof why, "DecExcept vector #%u fetch",
+				(unsigned)(address >> 2));
+			xband_set_here_latch(gen, HERE_EXCEPTION_PUSH, why);
 		}
 		// Trace exception-vector fetches in patch context (game patch
 		// installed = vtable set). Shows which exception fires inside a
