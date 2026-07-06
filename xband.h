@@ -39,6 +39,17 @@ typedef struct {
 	// (current - saved) levels with repeated kill+magicAddr hits — a constant
 	// readback broke that arithmetic and hung the box at game start.
 	uint8_t here_depth;
+	// MEMORY-VIEW latch — distinct from here_latch (the STATUS latch above,
+	// which feeds statusbits bit7-ish state and the L7 write routing). A
+	// DecExcept exception push "ghosts": status goes HERE, but the memory
+	// view STAYS the game map — the Line-A/TRAP handlers read the faulting
+	// address back (hook dispatch!), call game routines directly
+	// (ssf2.a v014: `jsr $48a6.w`) and rely on the always-mapped $3C0000
+	// fixed window for their own code. Only transAddr hits switch the view:
+	// assert=1 switches to the HERE/OS view only on a real entry
+	// (depth 0 -> 1, mapos/returnToOS); assert=0 switches back to the game
+	// view when the depth unwinds to 0 (mapgame, goaway).
+	uint8_t view_here;
 	// Game-time RX pacing: the GameTalk SyncoTron measures the VCnt at
 	// which each byte ARRIVES — on hardware the 2400-baud UART delivers
 	// ~4 bytes per video frame on a fixed clock. Our TCP pump fills the

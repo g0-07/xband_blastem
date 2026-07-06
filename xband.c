@@ -242,7 +242,7 @@ static void xband_recompute_mempointers(genesis_context *gen)
 	// writes, so mapgame's instruction stream at low addresses survives
 	// its own ctl=$16 write and the flip lands exactly on the
 	// `jmp magicAddr.w` RTE.
-	int game_time = !x->here_latch && x->game_cart;
+	int game_time = !x->view_here && x->game_cart;
 	if (game_time) {
 		// A non-standard safe-ROM window (below the static $300000 chunk[4],
 		// e.g. SSF2/Shell's $180000) must be served by the function path —
@@ -265,19 +265,11 @@ static void xband_recompute_mempointers(genesis_context *gen)
 			gen->m68k->mem_pointers[3] = x->game_cart;             // $210000..$300000 + $380000..$3BC000
 		}
 	} else if (x->control & BIT_ROM_HI) {
-		// Post-init (XBAND-OS) mode.
-		// The patch-vector injection is a BUS property: FRED overrides the
-		// data word on EVERY read of a match address regardless of the
-		// current mapping. With vectors armed, low reads must therefore go
-		// through xband_read_w (central xband_patch_lookup) — a flat
-		// save_storage pointer bypasses it. SSF2's myentry reads the hook
-		// number back from the faulting address while in the HERE context;
-		// without the injection it dispatched on patch-image bytes, v002
-		// (checksum skip) never ran, and the game's checksum failed on our
-		// overlay words → orange hang.
-		uint16_t vec_en = x->regs[KENBLL_OFF] |
-			((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
-		gen->m68k->mem_pointers[0] = vec_en ? NULL : (uint16_t *)gen->save_storage;
+		// Post-init (XBAND-OS) mode. (Ghost pushes keep view_here=0, so the
+		// Line-A/TRAP handlers see the game map — including the TRAP-word
+		// overlays in game_cart — and this branch only serves the REAL
+		// OS/HERE view.)
+		gen->m68k->mem_pointers[0] = (uint16_t *)gen->save_storage;
 		gen->m68k->mem_pointers[1] = NULL;
 		gen->m68k->mem_pointers[2] = gen->cart;
 		gen->m68k->mem_pointers[3] = x->cart_space - 0x100000;
@@ -661,6 +653,7 @@ static void xband_apply_soft(genesis_context *gen)
 static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char *why)
 {
 	xband *x = gen->extra;
+	uint8_t prev_depth = x->here_depth;
 	switch (mode) {
 	case HERE_EXCEPTION_PUSH:
 		if (x->here_depth < 7) {
@@ -677,8 +670,24 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 		break;
 	}
 	uint8_t effective = x->here_depth > 0;
-	if (x->here_latch == effective) {
-		return; // depth bookkeeping done; mapping unchanged
+	// MEMORY VIEW ("ghosting"): a DecExcept exception push takes the STATUS
+	// latch HERE (statusbits, L7 write routing) but leaves the memory view
+	// on the game map — the Line-A/TRAP handlers dispatch off the injected
+	// word at the faulting address and call game routines directly
+	// (ssf2.a v014: `jsr $48a6.w`); their own code lives in the always-
+	// mapped $3C0000 fixed window. Only transAddr hits move the view:
+	// assert=1 on a real entry (depth was 0: mapos/returnToOS), assert=0
+	// once the depth unwinds to 0 (mapgame / goaway's final hit).
+	uint8_t new_view = x->view_here;
+	if (mode == HERE_ASSERT && prev_depth == 0) {
+		new_view = 1;
+	} else if (mode == HERE_DEASSERT && x->here_depth == 0) {
+		new_view = 0;
+	}
+	int status_changed = x->here_latch != effective;
+	int view_changed = x->view_here != new_view;
+	if (!status_changed && !view_changed) {
+		return; // pure depth bookkeeping
 	}
 	uint8_t new_here = effective;
 	// errorRecover entry (mapos at $3C1A40): dump the MK2 patch's own error
@@ -688,7 +697,8 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	// the audited var layout: errorType +$34, syncSkips +$D6, fifoEmpty
 	// +$DA, late +$DE, lostSync +$E2, caughtLate +$E6, gameFrames +$EA,
 	// latencyCount +$F0, isLeader +$F1, gameHoldoff +$F3.
-	if (new_here && gen->m68k && gen->m68k->last_prefetch_address >= 0x3C1A30
+	if (view_changed && new_view && gen->m68k
+	    && gen->m68k->last_prefetch_address >= 0x3C1A30
 	    && gen->m68k->last_prefetch_address <= 0x3C1A50 && gen->save_storage) {
 		uint32_t a5r  = gen->m68k->aregs[5];
 		uint32_t base = ((a5r & 0xFF0000) == 0x3C0000) ? (a5r & 0xFFFF) : 0x38B2;
@@ -736,21 +746,25 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 		#undef PVAR_L
 		#undef PVAR_B
 	}
-	x->here_latch = new_here;
-	// Stale-backlog cap follows the latch (see xband_uart.h rx_drop_cap):
-	// bounded in game-time, unlimited during boot/ServerTalk.
-	x->uart.rx_drop_cap = new_here ? 0 : 28;
-	// GameTalk tunnel routing follows the latch too (see xband_uart.h
-	// tunnel_tx): game-time TX goes through the lockstep barrier, OS-time
-	// TX (ServerTalk + post-game GT resolve) keeps the daemon route.
-	x->uart.tunnel_tx = new_here ? 0 : 1;
-	fprintf(stderr, "[xband-here] latch -> %d depth=%d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
-		new_here, x->here_depth, why, x->kill, x->control,
+	if (status_changed) {
+		x->here_latch = new_here;
+		// Stale-backlog cap + GameTalk tunnel routing follow the VIEW, not
+		// the status latch: a ghost push is still game time — the GameTalk
+		// handlers keep reading/sending through the paced game-side paths.
+	}
+	fprintf(stderr, "[xband-here] latch -> %d depth=%d view=%d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
+		new_here, x->here_depth, new_view, why, x->kill, x->control,
 		gen->m68k ? gen->m68k->last_prefetch_address : 0);
 	fflush(stderr);
-	xband_recompute_mempointers(gen);
-	if (gen->m68k) {
-		m68k_invalidate_code_range(gen->m68k, 0, 0x3BC000);
+	if (view_changed) {
+		x->view_here = new_view;
+		// Pacing + tunnel routing are properties of the game-view phases.
+		x->uart.rx_drop_cap = new_view ? 0 : 28;
+		x->uart.tunnel_tx = new_view ? 0 : 1;
+		xband_recompute_mempointers(gen);
+		if (gen->m68k) {
+			m68k_invalidate_code_range(gen->m68k, 0, 0x3BC000);
+		}
 	}
 }
 
@@ -1250,7 +1264,7 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	// variant covers the chunks whose mem_pointers stay NULL. Note this
 	// uses the LATCH, not kill.kHereAssert (which is only the request —
 	// see xband.h). The zero-page mirror above still wins for $0..$FF.
-	if (!x->here_latch && x->game_cart && address < 0x3BC000) {
+	if (!x->view_here && x->game_cart && address < 0x3BC000) {
 		if (xband_safe_rom_hit(x, address)) {
 			// XBAND ROM overlaid on the cart bus; offset = address within
 			// the 512 KB-aligned window (chunk[4]'s mask semantics).
@@ -1598,14 +1612,14 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 		// them mid-retry: diagnosed as master catching 2/3 late triples
 		// (lucky refresh phase) while the slave caught none (unlucky phase)
 		// — every run died in 4 TX.
-		uint8_t use_budget = !x->here_latch &&
+		uint8_t use_budget = !x->view_here &&
 			!(x->uart.gt_mode && xband_sync_link_up());
 		{
 			static uint8_t last_ub = 0xFF;
 			if (use_budget != last_ub) {
 				last_ub = use_budget;
-				fprintf(stderr, "[xband-gate] use_budget=%d (latch=%d gt_mode=%d link=%d)\n",
-					use_budget, x->here_latch, x->uart.gt_mode, xband_sync_link_up());
+				fprintf(stderr, "[xband-gate] use_budget=%d (view=%d gt_mode=%d link=%d)\n",
+					use_budget, x->view_here, x->uart.gt_mode, xband_sync_link_up());
 				fflush(stderr);
 			}
 		}
@@ -2164,6 +2178,7 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	xband *x = calloc(sizeof(xband), 1);
 	x->here_latch = 1;  // DEFAULT pin: FRED active at power-on (boot ROM mapped)
 	x->here_depth = 1;  // one HERE level armed (latch = depth > 0)
+	x->view_here = 1;   // memory view boots on the FRED map too
 	// safe-RAM and safe-ROM both backed by separate buffers for now. We
 	// haven't pinned down the right FRED alias yet — empirically
 	// save_storage doesn't have the patch code at offset $8B8 (mapgame's
