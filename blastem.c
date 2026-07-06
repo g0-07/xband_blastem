@@ -506,7 +506,10 @@ int main(int argc, char ** argv)
 	// (0xC0000005 in the window proc). Run only the *second* concurrent instance
 	// silent + wall-clock paced; a lone instance keeps normal sound. User override
 	// via the env vars still wins.
-	int xband_second = xband_release ? xband_second_instance() : 0;
+	// Only game launches (relaunched with CLI args) participate in the
+	// second-instance audio detection — the transient argc==1 picker process
+	// must not claim the mutex, or it would make its own child look "second".
+	int xband_second = (xband_release && argc > 1) ? xband_second_instance() : 0;
 	int xband_diag = getenv("XBAND_DEBUG") != NULL;
 	// 2nd concurrent instance OR an explicit diagnostic run: force the dummy
 	// audio driver (no audio thread to starve on Win11) + wall-clock pacing, and
