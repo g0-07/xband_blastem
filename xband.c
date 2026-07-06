@@ -244,10 +244,21 @@ static void xband_recompute_mempointers(genesis_context *gen)
 	// `jmp magicAddr.w` RTE.
 	int game_time = !x->here_latch && x->game_cart;
 	if (game_time) {
-		gen->m68k->mem_pointers[0] = x->game_cart;             // $200..$10000
-		gen->m68k->mem_pointers[1] = x->game_cart;             // $10000..$200000
-		gen->m68k->mem_pointers[2] = x->game_cart + 0x100000;  // $200000..$210000 (mask $FFFF)
-		gen->m68k->mem_pointers[3] = x->game_cart;             // $210000..$300000 + $380000..$3BC000
+		if (x->ssf2_banking) {
+			// SSF-banked cart: only window 0 ($0-$7FFFF) is a stable flat
+			// mapping — chunk[0] ($200-$10000) lies inside it. Everything
+			// above goes through the xband_read_* function path (FUNC_NULL)
+			// with per-window bank translation.
+			gen->m68k->mem_pointers[0] = x->game_cart;
+			gen->m68k->mem_pointers[1] = NULL;
+			gen->m68k->mem_pointers[2] = NULL;
+			gen->m68k->mem_pointers[3] = NULL;
+		} else {
+			gen->m68k->mem_pointers[0] = x->game_cart;             // $200..$10000
+			gen->m68k->mem_pointers[1] = x->game_cart;             // $10000..$200000
+			gen->m68k->mem_pointers[2] = x->game_cart + 0x100000;  // $200000..$210000 (mask $FFFF)
+			gen->m68k->mem_pointers[3] = x->game_cart;             // $210000..$300000 + $380000..$3BC000
+		}
 	} else if (x->control & BIT_ROM_HI) {
 		// Post-init (XBAND-OS) mode.
 		gen->m68k->mem_pointers[0] = (uint16_t *)gen->save_storage;
@@ -284,6 +295,17 @@ static xband *get_xband(genesis_context *gen)
 		xband_recompute_mempointers(gen);
 	}
 	return gen->extra;
+}
+
+// Sega-SSF bank translation for the lock-on cart: bus address → game_cart
+// byte address. Window 0 ($0-$7FFFF) is fixed; windows 1-7 follow the
+// $A130Fx registers. Identity when the cart has no banking.
+static inline uint32_t xband_game_addr(xband *x, uint32_t address)
+{
+	if (!x->ssf2_banking || (address & 0x3FFFFF) < 0x80000) {
+		return address;
+	}
+	return ((uint32_t)x->ssf2_banks[(address >> 19) & 7] << 19) | (address & 0x7FFFF);
 }
 
 // Activated by XBAND_FRED_TRACE=1. Logs every kill/control register write and
@@ -967,7 +989,10 @@ static void xband_sync_patch_overlays(genesis_context *gen)
 		if (!x->overlay_active[v]) {
 			continue;
 		}
-		uint32_t off = (x->overlay_addr[v] & x->game_cart_mask) >> 1;
+		// Restore by the offset captured at install time — with SSF banking
+		// the bus address may map to a different bank meanwhile, but the
+		// overlaid WORD lives where we wrote it.
+		uint32_t off = x->overlay_off[v];
 		if (x->game_cart[off] != x->overlay_orig[v]) {
 			x->game_cart[off] = x->overlay_orig[v];
 			m68k_invalidate_code_range(gen->m68k,
@@ -987,9 +1012,10 @@ static void xband_sync_patch_overlays(genesis_context *gen)
 		if (!matchable || !((vec_en >> v) & 1)) {
 			continue;
 		}
-		uint32_t off = (addr & x->game_cart_mask) >> 1;
+		uint32_t off = (xband_game_addr(x, addr) & x->game_cart_mask) >> 1;
 		uint16_t replace = xband_patch_data(x, gen, v);
 		x->overlay_addr[v] = addr;
+		x->overlay_off[v] = off;
 		x->overlay_orig[v] = x->game_cart[off];
 		x->overlay_active[v] = 1;
 		if (x->game_cart[off] != replace) {
@@ -997,6 +1023,45 @@ static void xband_sync_patch_overlays(genesis_context *gen)
 			m68k_invalidate_code_range(gen->m68k, addr & ~1u, (addr & ~1u) + 2);
 		}
 	}
+}
+
+// Sega-SSF bank registers on !TIME ($A130F1-$A130FF, odd bytes). The lock-on
+// cart's own mapper listens here regardless of FRED state (FRED only claims
+// $0-$3FFFFF; $A13000 is the console's cart /TIME strobe). $A130F1 is the
+// SRAM control (window 0 is fixed), $F3/$F5/../$FF select the 512 KB bank for
+// windows 1-7 — same semantics as sega_mapper.c write_bank_reg.
+static void *xband_ssf2_bank_b(uint32_t address, void *context, uint8_t value)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	if (!x->ssf2_banking || !(address & 1)) {
+		return context;
+	}
+	uint32_t window = (address >> 1) & 7;
+	if (window == 0) {
+		return context; // $A130F1 = SRAM enable; window 0 not bankable
+	}
+	uint8_t bank = value & 0x1F;
+	if (x->ssf2_banks[window] != bank) {
+		x->ssf2_banks[window] = bank;
+		// The bytes behind any already-translated code in this 512 KB window
+		// just changed — retire those translations, then re-aim active patch
+		// overlays (they poke the game_cart bytes the bus currently maps).
+		if (gen->m68k) {
+			m68k_invalidate_code_range(gen->m68k, window << 19, (window + 1) << 19);
+		}
+		xband_sync_patch_overlays(gen);
+		fprintf(stderr, "[xband-ssf2] window %u <- bank %u (pc=$%06X)\n",
+			window, bank, m68k->last_prefetch_address);
+	}
+	return context;
+}
+
+static void *xband_ssf2_bank_w(uint32_t address, void *context, uint16_t value)
+{
+	// Word write to !TIME: the mapper latches the LOW byte (D0-D7) on the odd lane.
+	return xband_ssf2_bank_b(address | 1, context, (uint8_t)value);
 }
 
 static uint16_t xband_patch_data(xband *x, genesis_context *gen, int vec)
@@ -1113,7 +1178,7 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	// uses the LATCH, not kill.kHereAssert (which is only the request —
 	// see xband.h). The zero-page mirror above still wins for $0..$FF.
 	if (!x->here_latch && x->game_cart && address < 0x3BC000) {
-		return x->game_cart[(address & x->game_cart_mask) >> 1];
+		return x->game_cart[(xband_game_addr(x, address) & x->game_cart_mask) >> 1];
 	}
 	// FORCE_HARD_HERE CheckCart trick (Catapult source GameID.c:228+):
 	// Once the firmware has flipped to XBAND-OS mode (kRomHi=1) at least
@@ -2036,6 +2101,18 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 			byteswap_rom(gs, x->game_cart);
 			fprintf(stderr, "[xband] game cart loaded: %u bytes (pow2 %u)\n",
 			        lock_on_size, gs);
+			// Sega-SSF banked cart (SSF2 is 5 MB): standard header at +$100
+			// (checked on the RAW bytes, before byteswap) or any dump larger
+			// than the 4 MB bus window. Power-on state: identity banks.
+			x->ssf2_banking = lock_on_size > 0x400000 ||
+				!memcmp("SEGA SSF", (uint8_t *)lock_on + 0x100, 8);
+			for (int i = 0; i < 8; i++) {
+				x->ssf2_banks[i] = i;
+			}
+			if (x->ssf2_banking) {
+				fprintf(stderr, "[xband] lock-on cart uses SSF banking (%u banks)\n",
+					gs >> 19);
+			}
 		}
 	}
 
@@ -2049,7 +2126,7 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	byteswap_rom(0x400000, x->cart_space);
 	
 	info.mapper_type = MAPPER_XBAND;
-	info.map_chunks = base_chunks + 10;
+	info.map_chunks = base_chunks + 11;
 	info.map = calloc(sizeof(memmap_chunk), info.map_chunks);
 	// chunk[0] covers $200..$10000 — the zero page + FRED soft registers
 	// ($0..$1FF) live in the dedicated function-only chunk[9] (appended
@@ -2194,7 +2271,17 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.map[9].read_8 = xband_read_b;
 	info.map[9].write_16 = xband_write_w;
 	info.map[9].write_8 = xband_write_b;
-	memcpy(info.map + 10, base_map, base_chunks * sizeof(memmap_chunk));
+	// Chunk[10]: cart !TIME region ($A13000-$A13100) — the lock-on cart's own
+	// SSF banking mapper (SSF2). Function path, writes only; reads fall
+	// through as open bus. Placed before the appended base chunks so it wins
+	// the find_map_chunk walk. No-op unless x->ssf2_banking is set.
+	info.map[10].mask = 0xFFFFFF;
+	info.map[10].flags = 0;
+	info.map[10].start = 0xA13000;
+	info.map[10].end = 0xA13100;
+	info.map[10].write_16 = xband_ssf2_bank_w;
+	info.map[10].write_8 = xband_ssf2_bank_b;
+	memcpy(info.map + 11, base_map, base_chunks * sizeof(memmap_chunk));
 
 	return info;
 }

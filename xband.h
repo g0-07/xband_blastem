@@ -71,12 +71,24 @@ typedef struct {
 	uint32_t  game_cart_size;
 	uint32_t  game_cart_mask;        // size - 1, cached
 
+	// Sega-SSF banking of the lock-on cart (SSF2 is 5 MB > the 4 MB bus
+	// window). The cart's own mapper listens on !TIME ($A130Fx) regardless of
+	// FRED state: window 0 ($0-$7FFFF) is fixed, regs $F3/$F5/../$FF pick the
+	// 512 KB bank for windows 1-7. Game-time reads translate through this
+	// table; the flat mem_pointers fast path is disabled for banked ranges.
+	uint8_t ssf2_banking;            // lock-on has "SEGA SSF" header or >4 MB
+	uint8_t ssf2_banks[8];           // bank per 512 KB window (power-on: identity)
+
 	// Patch-vector overlays. The FRED patch engine overrides the data bus
 	// when the 68k FETCHES a configured address — the JIT executes the
 	// game directly from the game_cart buffer, so we mirror the override
 	// by writing the replacement word INTO the buffer (and restoring the
 	// original when the vector is disabled). Index = vector slot 0..10.
 	uint32_t overlay_addr[11];
+	uint32_t overlay_off[11];        // resolved game_cart word offset at install
+	                                 // time (bank translation applied) — restore
+	                                 // must hit the same word even if the SSF
+	                                 // banking changed since
 	uint16_t overlay_orig[11];
 	uint8_t  overlay_active[11];
 } xband;
