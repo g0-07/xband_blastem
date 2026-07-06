@@ -2447,6 +2447,10 @@ static void xb_launch_selected(void)
 	 * dials. Accept is non-blocking and the dial is deferred/tolerant, so a lone or
 	 * remote-matched instance simply runs unlocked. */
 	putenv("XBAND_UART_RX_BYTES_PER_SEC=0");
+	// Real hardware never hands a cold-booting game zeroed work RAM (power-on
+	// garbage / XBAND-OS leftovers). SSF2's early-VBL guard ($A5FA) depends on
+	// it — see genesis.c ram-init.
+	putenv("XBAND_RAM_INIT_RANDOM=1");
 	if (xb_slot == 0) {
 		putenv("XBAND_SYNC_LISTEN=5900");
 	} else {

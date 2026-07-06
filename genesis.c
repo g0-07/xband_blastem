@@ -1884,7 +1884,14 @@ genesis_context *alloc_init_genesis(rom_info *rom, void *main_rom, void *lock_on
 	gen->cart = main_rom;
 	gen->lock_on = lock_on;
 	gen->work_ram = calloc(2, RAM_WORDS);
-	if (!strcmp("random", tern_find_path_default(config, "system\0ram_init\0", (tern_val){.ptrval = "zero"}, TVAL_PTR).ptrval))
+	// XBAND: real hardware never hands a game zeroed RAM — at cart cold-boot
+	// the work RAM holds power-on garbage / whatever the XBAND OS left there.
+	// SSF2's VBL guard flag ($A5FA) relies on that: with zeroed RAM the guard
+	// falls through before the game's init ($6612 -> jsr $27A) has cleared
+	// $A612/$A614, and the VBL phase dispatcher `jmp $3f48(pc,d0.w)` jumps
+	// wild into data. The picker relaunch sets XBAND_RAM_INIT_RANDOM.
+	if (getenv("XBAND_RAM_INIT_RANDOM") ||
+	    !strcmp("random", tern_find_path_default(config, "system\0ram_init\0", (tern_val){.ptrval = "zero"}, TVAL_PTR).ptrval))
 	{
 		srand(time(NULL));
 		for (int i = 0; i < RAM_WORDS; i++)
