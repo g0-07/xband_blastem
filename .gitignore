@@ -7,4 +7,6 @@ nuklear_ui/*.o
 # release package (bundles copyrighted ROMs + built binaries)
 release/
 xband-daemon*.yaml
+xband-daemon*.log
 blastem.log
+blastem2.log

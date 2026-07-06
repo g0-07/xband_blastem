@@ -64,10 +64,32 @@ int xband_launch_daemon(const char *exe_path, const char *cfg_path)
 	si.cb = sizeof(si);
 	memset(&pi, 0, sizeof(pi));
 
+	/* Route the hidden daemon's stdout/stderr to <cfg minus .yaml>.log so the
+	 * P2P/matchmaking phase stays debuggable (a CREATE_NO_WINDOW process has
+	 * nowhere else to put its logs). */
+	HANDLE hlog = INVALID_HANDLE_VALUE;
+	{
+		char logpath[1024];
+		snprintf(logpath, sizeof(logpath), "%s", cfg_path);
+		char *dot = strrchr(logpath, '.');
+		if (dot && !strchr(dot, '\\') && !strchr(dot, '/')) *dot = 0;
+		strncat(logpath, ".log", sizeof(logpath) - strlen(logpath) - 1);
+		SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+		hlog = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, &sa,
+			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (hlog != INVALID_HANDLE_VALUE) {
+			si.dwFlags |= STARTF_USESTDHANDLES;
+			si.hStdOutput = hlog;
+			si.hStdError = hlog;
+			si.hStdInput = NULL;
+		}
+	}
+
 	BOOL ok = CreateProcessA(
-		NULL, cmd, NULL, NULL, FALSE,
+		NULL, cmd, NULL, NULL, hlog != INVALID_HANDLE_VALUE /* inherit for the log handle */,
 		CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
 		NULL, NULL, &si, &pi);
+	if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
 	if (!ok) {
 		fprintf(stderr, "[xband-launch] CreateProcess failed (%lu): %s\n",
 			(unsigned long)GetLastError(), cmd);
