@@ -31,6 +31,7 @@
 #include "menu.h"
 #include "zip.h"
 #include "event_log.h"
+#include "xband_launch.h"
 #ifndef DISABLE_NUKLEAR
 #include "nuklear_ui/blastem_nuklear.h"
 #endif
@@ -470,6 +471,36 @@ int main(int argc, char ** argv)
 #ifdef _WIN32
 	install_crash_handler();
 #endif
+	// GUI-subsystem (-mwindows) builds have no console; route stderr traces to a
+	// logfile next to the exe only when explicitly debugging. Default: silent.
+	if (getenv("XBAND_DEBUG")) {
+		char *dir = get_exe_dir();
+		char logpath[1024];
+		snprintf(logpath, sizeof(logpath), "%s/blastem.log", dir ? dir : ".");
+		freopen(logpath, "w", stderr);
+	}
+	// Phase-1 hook: optionally spawn the Go daemon ourselves, hidden. The picker
+	// (Phase 2) will call this directly; for now it's env-gated so the existing
+	// batch/daemon flow is unaffected. Requires XBAND_SERVER=host:port; UART port
+	// from XBAND_TCP_PORT (default 5800). xband-bridge(.exe) resolved next to us.
+	if (getenv("XBAND_SPAWN_DAEMON") && getenv("XBAND_SERVER")) {
+		char *dir = get_exe_dir();
+		const char *port_s = getenv("XBAND_TCP_PORT");
+		int uart_port = port_s ? atoi(port_s) : 5800;
+		char exe[1024], cfg[1024];
+		snprintf(exe, sizeof(exe), "%s/xband-bridge%s", dir ? dir : ".",
+#ifdef _WIN32
+			".exe"
+#else
+			""
+#endif
+		);
+		snprintf(cfg, sizeof(cfg), "%s/xband-daemon.yaml", dir ? dir : ".");
+		if (!xband_write_daemon_config(cfg, getenv("XBAND_SERVER"), uart_port)) {
+			xband_launch_daemon(exe, cfg);
+			atexit(xband_launch_shutdown);
+		}
+	}
 	config = load_config();
 	int width = -1;
 	int height = -1;
