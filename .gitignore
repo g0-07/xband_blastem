@@ -4,3 +4,7 @@ blastem
 libblastem.so
 zlib/*.o
 nuklear_ui/*.o
+# release package (bundles copyrighted ROMs + built binaries)
+release/
+xband-daemon*.yaml
+blastem.log

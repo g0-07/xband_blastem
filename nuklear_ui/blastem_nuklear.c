@@ -2464,8 +2464,25 @@ static void xb_launch_selected(void)
 void view_xband_home(struct nk_context *context)
 {
 	if (!xb_server_init) {
+		/* 1) per-user persisted value wins */
 		char *s = tern_find_path_default(config, "xband\0server\0",
-			(tern_val){.ptrval = "127.0.0.1:57676"}, TVAL_PTR).ptrval;
+			(tern_val){.ptrval = NULL}, TVAL_PTR).ptrval;
+		static char filebuf[128];
+		if (!s || !*s) {
+			/* 2) bundled default from xband.cfg next to the exe (line "addr" or "server=addr") */
+			char *cfgp = xb_exe_path(PATH_SEP "xband.cfg");
+			FILE *cf = fopen(cfgp, "r");
+			free(cfgp);
+			if (cf) {
+				if (fgets(filebuf, sizeof(filebuf), cf)) {
+					char *nl = strpbrk(filebuf, "\r\n"); if (nl) *nl = 0;
+					char *eq = strchr(filebuf, '=');
+					s = eq ? eq + 1 : filebuf;
+				}
+				fclose(cf);
+			}
+		}
+		if (!s || !*s) s = "127.0.0.1:57676"; /* 3) fallback */
 		strncpy(xb_server, s, sizeof(xb_server) - 1);
 		xb_server_init = 1;
 	}
