@@ -31,6 +31,14 @@ typedef struct {
 	// is why mapgame's register end state equals its intermediate state
 	// yet the mapping differs: the flip happens at `jmp magicAddr.w`.
 	uint8_t here_latch;
+	// HERE nesting depth (kaddrstatusH bits 2:0). FRED counts assert/deassert
+	// transitions: every transAddr hit with kHereAssert=1 (and every DecExcept
+	// vector fetch) increments, every hit with kHereAssert=0 decrements; the
+	// latch is (depth > 0). Patches read it back through statusbits ($3BC0FB):
+	// SSF2's comein/goaway save the entry depth and unwind exactly
+	// (current - saved) levels with repeated kill+magicAddr hits — a constant
+	// readback broke that arithmetic and hung the box at game start.
+	uint8_t here_depth;
 	// Game-time RX pacing: the GameTalk SyncoTron measures the VCnt at
 	// which each byte ARRIVES — on hardware the 2400-baud UART delivers
 	// ~4 bytes per video frame on a fixed clock. Our TCP pump fills the

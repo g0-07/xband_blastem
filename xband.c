@@ -636,9 +636,23 @@ static void xband_apply_soft(genesis_context *gen)
 static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const char *why)
 {
 	xband *x = gen->extra;
-	if (x->here_latch == new_here) {
-		return;
+	// HERE nesting depth (statusbits bits 2:0): every assert increments,
+	// every deassert decrements, the latch itself is (depth > 0). Repeated
+	// same-direction hits MUST still count — SSF2's goaway unwinds exactly
+	// (current - entry-depth) levels through repeated kill+magicAddr hits
+	// and reads the depth back through statusbits ($3BC0FB).
+	if (new_here) {
+		if (x->here_depth < 7) {
+			x->here_depth++;
+		}
+	} else if (x->here_depth) {
+		x->here_depth--;
 	}
+	uint8_t effective = x->here_depth > 0;
+	if (x->here_latch == effective) {
+		return; // depth bookkeeping done; mapping unchanged
+	}
+	new_here = effective;
 	// errorRecover entry (mapos at $3C1A40): dump the MK2 patch's own error
 	// diagnostics. patchVars live in the $3C0000 window backed by
 	// gen->save_storage; base = live a5 (errorRecover runs with a5 -> patch
@@ -702,8 +716,8 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const c
 	// tunnel_tx): game-time TX goes through the lockstep barrier, OS-time
 	// TX (ServerTalk + post-game GT resolve) keeps the daemon route.
 	x->uart.tunnel_tx = new_here ? 0 : 1;
-	fprintf(stderr, "[xband-here] latch -> %d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
-		new_here, why, x->kill, x->control,
+	fprintf(stderr, "[xband-here] latch -> %d depth=%d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
+		new_here, x->here_depth, why, x->kill, x->control,
 		gen->m68k ? gen->m68k->last_prefetch_address : 0);
 	fflush(stderr);
 	xband_recompute_mempointers(gen);
@@ -1590,7 +1604,11 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 		// keep it at 0; comein/goaway store and diff it, 0==0 is
 		// consistent).
 		if (offset == 0x7D) {
-			uint8_t sb = (x->kill & BIT_HERE_ASSERT) ? 0x80 : 0x00;
+			// kaddrstatusH: bit 7 = the HERE latch (the actual state, not the
+			// kHereAssert request bit), bits 2:0 = HERE nesting depth. SSF2's
+			// comein/goaway do depth arithmetic on this; the old constant
+			// readback hung the box at game start.
+			uint8_t sb = (x->here_latch ? 0x80 : 0x00) | (x->here_depth & 7);
 			static int sb_log = 0;
 			if (sb_log < 10) {
 				sb_log++;
@@ -2106,6 +2124,7 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.is_save_lock_on = 0;
 	xband *x = calloc(sizeof(xband), 1);
 	x->here_latch = 1;  // DEFAULT pin: FRED active at power-on (boot ROM mapped)
+	x->here_depth = 1;  // one HERE level armed (latch = depth > 0)
 	// safe-RAM and safe-ROM both backed by separate buffers for now. We
 	// haven't pinned down the right FRED alias yet — empirically
 	// save_storage doesn't have the patch code at offset $8B8 (mapgame's
