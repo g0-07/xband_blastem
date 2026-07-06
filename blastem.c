@@ -504,6 +504,12 @@ int main(int argc, char ** argv)
 	if (xband_second) {
 		if (!getenv("SDL_AUDIODRIVER"))      putenv("SDL_AUDIODRIVER=dummy");
 		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=60");
+		// Dummy audio has no audio thread to starve, so it is safe to trace here.
+		// Capture UART/patch/FRED activity so a crash log pinpoints what the box
+		// was doing (the 2nd instance is the consistent crasher during connect).
+		if (!getenv("XBAND_UART_TRACE"))  putenv("XBAND_UART_TRACE=1");
+		if (!getenv("XBAND_PATCH_TRACE")) putenv("XBAND_PATCH_TRACE=1");
+		if (!getenv("XBAND_FRED_TRACE"))  putenv("XBAND_FRED_TRACE=1");
 	}
 	// GUI-subsystem (-mwindows) builds have no console; route stderr to a per-instance
 	// logfile next to the exe in release mode (so crashes are diagnosable) or when
