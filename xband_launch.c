@@ -88,6 +88,16 @@ void xband_launch_shutdown(void)
 	if (g_daemon) { CloseHandle(g_daemon); g_daemon = NULL; }
 }
 
+int xband_second_instance(void)
+{
+	/* Named mutex in the session-local namespace: the object lives as long as any
+	 * instance holds a handle. The first instance creates it; every later one that
+	 * finds it already present is a "second" instance. Handle intentionally kept
+	 * (leaked) for the process lifetime so the object persists while we run. */
+	HANDLE m = CreateMutexA(NULL, FALSE, "XBAND_BlastEm_Running");
+	return (m && GetLastError() == ERROR_ALREADY_EXISTS) ? 1 : 0;
+}
+
 #else /* POSIX */
 #include <unistd.h>
 #include <signal.h>
@@ -117,5 +127,10 @@ void xband_launch_shutdown(void)
 		kill(g_daemon_pid, SIGTERM);
 		g_daemon_pid = 0;
 	}
+}
+
+int xband_second_instance(void)
+{
+	return 0; /* single-instance audio contention is a Windows-specific concern */
 }
 #endif

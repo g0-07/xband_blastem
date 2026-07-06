@@ -27,4 +27,13 @@ int xband_launch_daemon(const char *exe_path, const char *cfg_path);
 /* Kill the launched daemon and release the job. Safe to call if none was launched. */
 void xband_launch_shutdown(void);
 
+/*
+ * Returns 1 if another XBAND BlastEm instance (same user session) is already
+ * running, else 0. Held via a named mutex for the process lifetime. Used to run
+ * the second concurrent instance silent (the real Win11 SDL audio driver crashes
+ * when two windows contend); a lone instance keeps normal sound. Windows-only;
+ * returns 0 on other platforms.
+ */
+int xband_second_instance(void);
+
 #endif /* XBAND_LAUNCH_H_ */

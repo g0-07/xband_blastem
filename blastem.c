@@ -486,12 +486,33 @@ int main(int argc, char ** argv)
 #ifdef _WIN32
 	install_crash_handler();
 #endif
-	// GUI-subsystem (-mwindows) builds have no console; route stderr traces to a
-	// logfile next to the exe only when explicitly debugging. Default: silent.
-	if (getenv("XBAND_DEBUG")) {
+	// XBAND release layout = roms/games.txt next to the exe. Drives per-instance
+	// logging and the two-instance audio workaround below.
+	int xband_release = 0;
+	{
+		char *dir = get_exe_dir();
+		char probe[1024];
+		snprintf(probe, sizeof(probe), "%s/roms/games.txt", dir ? dir : ".");
+		FILE *pf = fopen(probe, "r");
+		if (pf) { fclose(pf); xband_release = 1; }
+	}
+	// The real SDL audio driver crashes on Win11 when two BlastEm windows contend
+	// (0xC0000005 in the window proc). Run only the *second* concurrent instance
+	// silent + wall-clock paced; a lone instance keeps normal sound. User override
+	// via the env vars still wins.
+	int xband_second = xband_release ? xband_second_instance() : 0;
+	if (xband_second) {
+		if (!getenv("SDL_AUDIODRIVER"))      putenv("SDL_AUDIODRIVER=dummy");
+		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=60");
+	}
+	// GUI-subsystem (-mwindows) builds have no console; route stderr to a per-instance
+	// logfile next to the exe in release mode (so crashes are diagnosable) or when
+	// explicitly debugging. Default (non-release): silent.
+	if (xband_release || getenv("XBAND_DEBUG")) {
 		char *dir = get_exe_dir();
 		char logpath[1024];
-		snprintf(logpath, sizeof(logpath), "%s/blastem.log", dir ? dir : ".");
+		snprintf(logpath, sizeof(logpath), "%s/blastem%s.log", dir ? dir : ".",
+			xband_second ? "2" : "");
 		freopen(logpath, "w", stderr);
 	}
 	// Phase-1 hook: optionally spawn the Go daemon ourselves, hidden. The picker
