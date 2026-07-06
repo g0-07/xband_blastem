@@ -20,6 +20,9 @@
 #include "../png.h"
 #include "../controller_info.h"
 #include "../bindings.h"
+#include "../xband_launch.h"
+#include "../xband_firmware.h"
+#include "../zlib/zlib.h"
 
 static struct nk_context *context;
 static struct rawfb_context *fb_context;
@@ -2366,6 +2369,364 @@ ui_image *load_ui_image(char *name)
 	}
 }
 
+/* ==== XBAND launcher ======================================================== */
+
+#define XBAND_MAX_GAMES 64
+typedef struct {
+	char     *title;
+	char     *file;     /* name inside roms/ to start; NULL = ROM not found */
+	uint32_t size, crc; /* identity of the ROM (crc 0: go by file name only) */
+} xb_game;
+static xb_game xb_games[XBAND_MAX_GAMES];
+static int   xb_num_games = -1;               /* -1 = not yet loaded */
+static int   xb_num_found = 0;
+static int   xb_sel_game = 0;
+static char *xb_rom;                          /* the XBAND cartridge's ROM inside roms/, NULL = not found */
+static int   xb_slot = 0;                     /* 0 = Player 1, 1 = Player 2 */
+static char  xb_server[128];
+static uint8_t xb_server_init;
+static char  xb_version[64];
+
+static char *xb_exe_path(const char *rel)      /* rel begins with PATH_SEP */
+{
+	char *dir = get_exe_dir();
+	return alloc_concat(dir ? dir : ".", rel);
+}
+
+/* First line of a small text file next to the exe, without line end. */
+static void xb_read_line(const char *rel, char *out, size_t out_size)
+{
+	char *path = xb_exe_path(rel);
+	FILE *f = fopen(path, "r");
+	free(path);
+	out[0] = 0;
+	if (!f) return;
+	if (!fgets(out, out_size, f)) out[0] = 0;
+	fclose(f);
+	out[strcspn(out, "\r\n")] = 0;
+}
+
+/* Players bring their own ROMs, games and XBAND cartridge, under any file name
+ * (.bin/.md/.gen/.smd/.rom/.zip): recognise them by content. */
+static void xb_scan_roms(void)
+{
+	static const char *exts[] = {"bin", "md", "gen", "smd", "rom", "zip"};
+	char *dir = xb_exe_path(PATH_SEP "roms");
+	size_t num = 0;
+	dir_entry *list = get_dir_list(dir, &num);
+	for (int g = 0; g < xb_num_games; g++) {
+		if (xb_games[g].crc) {
+			free(xb_games[g].file);
+			xb_games[g].file = NULL;
+		}
+	}
+	free(xb_rom);
+	xb_rom = NULL;
+	for (size_t i = 0; i < num; i++) {
+		if (list[i].is_dir) continue;
+		char *ext = path_extension(list[i].name);
+		uint8_t known = 0;
+		for (size_t e = 0; ext && e < sizeof(exts)/sizeof(*exts); e++) {
+			known |= !strcasecmp(ext, exts[e]);
+		}
+		free(ext);
+		if (!known) continue;
+		char const *parts[] = {dir, PATH_SEP, list[i].name};
+		char *path = alloc_concat_m(3, parts);
+		FILE *f = fopen(path, "rb");
+		long fsize = f ? file_size(f) : 0;
+		if (f) fclose(f);
+		void *rom = NULL;
+		uint32_t size = 0;
+		if (fsize >= 64 * 1024 && fsize <= 16 * 1024 * 1024) {
+			size = load_rom(path, &rom, NULL);
+		}
+		free(path);
+		if (rom && !xb_rom && xband_rom_is_original(rom, size)) {
+			xb_rom = strdup(list[i].name);
+		}
+		for (int g = 0; rom && g < xb_num_games; g++) {
+			/* zip entries come padded to a power of two */
+			if (xb_games[g].crc && !xb_games[g].file && size >= xb_games[g].size
+				&& crc32(crc32(0, NULL, 0), rom, xb_games[g].size) == xb_games[g].crc) {
+				xb_games[g].file = strdup(list[i].name);
+			}
+		}
+		free(rom);
+	}
+	if (list) free_dir_list(list, num);
+	free(dir);
+	xb_num_found = 0;
+	for (int g = 0; g < xb_num_games; g++) {
+		xb_num_found += xb_games[g].file != NULL;
+		fprintf(stderr, "[xband-launch] %s: %s\n", xb_games[g].title, xb_games[g].file ? xb_games[g].file : "ROM not found");
+	}
+	/* never leave a game selected that cannot be started if another can */
+	for (int g = 0; xb_num_found && !xb_games[xb_sel_game].file && g < xb_num_games; g++) {
+		if (xb_games[g].file) xb_sel_game = g;
+	}
+	fprintf(stderr, "[xband-launch] XBAND ROM: %s\n", xb_rom ? xb_rom : "not found");
+	fprintf(stderr, "[xband-launch] %d of %d games, selected: %s\n", xb_num_found, xb_num_games, xb_games[xb_sel_game].title);
+}
+
+/* Updater: xband-bridge asks GitHub for a newer release (BlastEm itself has no
+ * HTTPS) and leaves update-available.txt next to the exe: tag, title, URL of the
+ * package. The launcher shows a button instead of its version; the bridge then
+ * installs the package after the launcher has closed and starts it again. */
+static char xb_upd_name[96], xb_upd_url[512];
+static int xb_upd_polls;
+
+static char *xb_bridge_path(void)
+{
+	return xb_exe_path(PATH_SEP "xband-bridge"
+#ifdef _WIN32
+		".exe"
+#endif
+	);
+}
+
+static void xb_update_check(void)
+{
+	char *bridge = xb_bridge_path();
+	char *dir = get_exe_dir();
+	const char *argv[] = {bridge, "update-check", "-dir", dir ? dir : ".", NULL};
+	xband_run_detached(argv);
+	free(bridge);
+	xb_upd_polls = 40;              /* look for its answer for about 20 s */
+}
+
+static void xb_update_poll(void)
+{
+	static int frame;
+	if (xb_upd_url[0] || xb_upd_polls <= 0 || ++frame % 30) return;
+	xb_upd_polls--;
+	char *path = xb_exe_path(PATH_SEP "update-available.txt");
+	FILE *f = fopen(path, "r");
+	free(path);
+	if (!f) return;
+	char tag[64], name[96], url[512];
+	if (fgets(tag, sizeof(tag), f) && fgets(name, sizeof(name), f) && fgets(url, sizeof(url), f)) {
+		name[strcspn(name, "\r\n")] = 0;
+		url[strcspn(url, "\r\n")] = 0;
+		snprintf(xb_upd_name, sizeof(xb_upd_name), "%s", name);
+		snprintf(xb_upd_url, sizeof(xb_upd_url), "%s", url);
+		fprintf(stderr, "[xband-update] %s available: %s\n", xb_upd_name, xb_upd_url);
+	}
+	fclose(f);
+}
+
+static void xb_update_install(void)
+{
+	char *bridge = xb_bridge_path();
+	char *exe = xb_exe_path(PATH_SEP "blastem"
+#ifdef _WIN32
+		".exe"
+#endif
+	);
+	char *dir = get_exe_dir();
+	char pid[24];
+	snprintf(pid, sizeof(pid), "%ld", xband_pid());
+	const char *argv[] = {bridge, "update-apply", "-dir", dir ? dir : ".", "-url", xb_upd_url,
+		"-wait", pid, "-restart", exe, NULL};
+	if (!xband_run_detached(argv)) {
+		exit(0);                    /* the bridge waits for us, installs and starts the launcher again */
+	}
+	free(bridge);
+	free(exe);
+}
+
+static void xb_load_games(void)
+{
+	xb_num_games = 0;
+	char *path = xb_exe_path(PATH_SEP "roms" PATH_SEP "games.txt");
+	FILE *f = fopen(path, "r");
+	free(path);
+	if (!f) return;
+	char line[512];
+	/* <romfile><TAB><Display Title>[<TAB><size><TAB><crc32 hex>]; # and blank
+	 * lines skipped. Without size and crc the file name alone counts. */
+	while (xb_num_games < XBAND_MAX_GAMES && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (line[0] == 0 || line[0] == '#') continue;
+		char *file = strtok(line, "\t|");
+		char *title = strtok(NULL, "\t|");
+		char *size = strtok(NULL, "\t|");
+		char *crc = strtok(NULL, "\t|");
+		if (!file) continue;
+		xb_game *g = xb_games + xb_num_games++;
+		memset(g, 0, sizeof(*g));
+		g->title = strdup(title ? title : file);
+		if (size && crc) {
+			g->size = strtoul(size, NULL, 10);
+			g->crc = strtoul(crc, NULL, 16);
+		} else {
+			g->file = strdup(file);
+		}
+	}
+	fclose(f);
+	xb_read_line(PATH_SEP "version.txt", xb_version, sizeof(xb_version));
+	xb_scan_roms();
+}
+
+/* true in the XBAND package (roms/games.txt next to the program) */
+static int xband_release_mode(void)
+{
+	if (xb_num_games < 0) xb_load_games();
+	return xb_num_games > 0;
+}
+
+static char *xb_rom_path(const char *file)
+{
+	char *rel = alloc_concat(PATH_SEP "roms" PATH_SEP, file);
+	char *path = xb_exe_path(rel);
+	free(rel);
+	return path;
+}
+
+static void xb_launch_selected(void)
+{
+	char slotc = '1' + xb_slot;
+	int uart_port = 5800 + xb_slot;
+
+	/* Start the game in a new process (`blastem -o <game> <firmware>`) instead of
+	 * loading it here with init_system_with_media; for XBAND only that way is stable.
+	 * The child inherits these variables: UART port, start of the bridge, server, save
+	 * directory (every player has a box of their own). */
+	static char env_port[32], env_server[192], env_savedir[256];
+	snprintf(env_port, sizeof(env_port), "XBAND_TCP_PORT=%d", uart_port);
+	putenv(env_port);
+	putenv("XBAND_SPAWN_DAEMON=1");
+	snprintf(env_server, sizeof(env_server), "XBAND_SERVER=%s", xb_server);
+	putenv(env_server);
+	/* Not $ROMNAME: the box must stay the same when its ROM file is renamed. */
+	snprintf(env_savedir, sizeof(env_savedir),
+		"XBAND_SAVE_DIR=$USERDATA" PATH_SEP "blastem" PATH_SEP "xband-slot%c" PATH_SEP "rom-1.0", slotc);
+	putenv(env_savedir);
+	/* No throttle for received bytes here, the bridge paces them already. Both
+	 * together are too slow for the start of a match. */
+	putenv("XBAND_UART_RX_BYTES_PER_SEC=0");
+	// work RAM of a real console is not empty at the start, see genesis.c
+	putenv("XBAND_RAM_INIT_RANDOM=1");
+	/* Frame lock with the opponent, carried by the bridge: the same way whether they
+	 * sit at another PC or play in the second window here. */
+	putenv(xb_slot == 0 ? "XBAND_SYNC_BRIDGE=5910" : "XBAND_SYNC_BRIDGE=5911");
+
+	char *fw   = xb_rom_path(xb_rom);
+	char *game = xb_rom_path(xb_games[xb_sel_game].file);
+	char *exe  = xb_exe_path(PATH_SEP "blastem"
+#ifdef _WIN32
+		".exe"
+#endif
+	);
+
+	int rc = xband_relaunch(exe, game, fw);
+	free(exe);
+	if (rc == 0) {
+		/* Hand off to the fresh process. */
+		exit(0);
+	}
+	/* that failed: load it in this process */
+	set_lockon_media(game);
+	init_system_with_media(fw, SYSTEM_UNKNOWN);
+	free(fw); free(game);
+	clear_view_stack();
+	show_play_view();
+}
+
+void view_xband_home(struct nk_context *context)
+{
+	static const struct nk_color gold = {242, 183, 10, 255}, dim = {120, 120, 120, 255};
+	if (!xb_server_init) {
+		/* the server comes from xband.cfg next to the exe (line "addr" or
+		 * "server=addr") - no field in the launcher: whoever needs another
+		 * server edits that file. (An address typed into the field of older
+		 * versions, config key xband/own_server, is no longer used.) */
+		char line[160];
+		xb_read_line(PATH_SEP "xband.cfg", line, sizeof(line));
+		char *eq = strchr(line, '=');
+		char *def = eq ? eq + 1 : line;
+		snprintf(xb_server, sizeof(xb_server), "%s", *def ? def : "127.0.0.1:57676");
+		xb_server_init = 1;
+	}
+	uint32_t width = render_width();
+	uint32_t height = render_height();
+	float fh = context->style.font->height;
+	xb_game *sel = xb_games + xb_sel_game;
+	if (nk_begin(context, "XBAND", nk_rect(0, 0, width, height), NK_WINDOW_NO_SCROLLBAR)) {
+		static const float title_row[] = {0.36f, 0.64f};
+		nk_layout_row(context, NK_DYNAMIC, fh * 1.3f, 2, title_row);
+		nk_label_colored(context, "BlastEm for XBAND", NK_TEXT_LEFT, gold);
+		static int upd_asked;
+		if (!upd_asked) {           /* only the launcher asks, not every game start */
+			upd_asked = 1;
+			xb_update_check();
+		}
+		xb_update_poll();
+		if (xb_upd_url[0]) {
+			char label[128];
+			snprintf(label, sizeof(label), "Update to %s", xb_upd_name);
+			if (nk_button_label(context, label)) {
+				xb_update_install();
+			}
+		} else {
+			nk_label_colored(context, xb_version, NK_TEXT_RIGHT, dim);
+		}
+
+		/* two columns, so that all games are visible without scrolling */
+		/* (drawn in list order: the keyboard/gamepad focus starts on the first
+		 * selectable one, which must be the one xb_scan_roms chose) */
+		nk_layout_row_dynamic(context, fh * 1.35f, 2);
+		for (int i = 0; i < xb_num_games; i++) {
+			if (xb_games[i].file) {
+				int selected = i == xb_sel_game;
+				nk_selectable_label(context, xb_games[i].title, NK_TEXT_ALIGN_LEFT, &selected);
+				if (selected) xb_sel_game = i;
+			} else {
+				nk_label_colored(context, xb_games[i].title, NK_TEXT_LEFT, dim);
+			}
+		}
+
+		nk_layout_row_dynamic(context, fh * 1.3f, 1);
+		char status[128];
+		if (!xb_num_found) {
+			nk_label_colored(context, "No game found. Put your ROMs into the \"roms\" folder.", NK_TEXT_CENTERED, gold);
+		} else if (!xb_rom) {
+			nk_label_colored(context, "XBAND ROM missing in the \"roms\" folder", NK_TEXT_CENTERED, gold);
+		} else {
+			snprintf(status, sizeof(status), xb_num_found == xb_num_games ? "All %d games found"
+				: "%d of %d games found, grey = ROM missing", xb_num_found, xb_num_games);
+			nk_label_colored(context, status, NK_TEXT_CENTERED, dim);
+		}
+		nk_layout_row_dynamic(context, fh * 1.5f, 3);
+		if (nk_button_label(context, "ROM folder")) {
+			char *dir = xb_exe_path(PATH_SEP "roms");
+			xband_open_folder(dir);
+			free(dir);
+		}
+		if (nk_button_label(context, "Search again")) {
+			xb_scan_roms();
+			sel = xb_games + xb_sel_game;
+		}
+		if (nk_button_label(context, "Controls")) {
+			push_view(view_settings);
+		}
+
+		nk_layout_row_dynamic(context, fh * 1.3f, 1);
+		nk_checkbox_label(context, " This is the second player on this PC", &xb_slot);
+
+		nk_layout_row_dynamic(context, fh * 1.9f, 1);
+		if (sel->file && xb_rom) {
+			snprintf(status, sizeof(status), "Play %s", sel->title);
+			if (nk_button_label(context, status)) {
+				xb_launch_selected();
+			}
+		} else {
+			nk_label_colored(context, xb_rom ? "Choose a game to play" : "XBAND ROM version 1.0 needed", NK_TEXT_CENTERED, dim);
+		}
+		nk_end(context);
+	}
+}
+
 void blastem_nuklear_init(uint8_t file_loaded)
 {
 	context = nk_sdl_init(render_get_window());
@@ -2391,6 +2752,10 @@ void blastem_nuklear_init(uint8_t file_loaded)
 	
 	if (file_loaded) {
 		current_view = view_play;
+	} else if (xband_release_mode()) {
+		/* XBAND release layout (roms/games.txt bundled): curated game picker */
+		current_view = view_xband_home;
+		set_content_binding_state(0);
 	} else {
 		current_view = view_menu;
 		set_content_binding_state(0);

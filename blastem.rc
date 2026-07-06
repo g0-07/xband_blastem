@@ -7,12 +7,12 @@ BEGIN
     BLOCK "040904E4"
     BEGIN
       VALUE "CompanyName", "RetroDev"
-      VALUE "FileDescription", "BlastEm - A fast and accurate Genesis/Megadrive emulator"
+      VALUE "FileDescription", "BlastEm for XBAND"
       VALUE "FileVersion", "1.0"
       VALUE "InternalName", "blastem"
       VALUE "LegalCopyright", "Copyright 2011-2016 Michael Pavone"
       VALUE "OriginalFilename", "blastem.exe"
-      VALUE "ProductName", "BlastEm"
+      VALUE "ProductName", "BlastEm for XBAND"
       VALUE "ProductVersion", "0.4.0"
     END
   END
