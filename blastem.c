@@ -501,12 +501,16 @@ int main(int argc, char ** argv)
 	// silent + wall-clock paced; a lone instance keeps normal sound. User override
 	// via the env vars still wins.
 	int xband_second = xband_release ? xband_second_instance() : 0;
-	if (xband_second) {
+	int xband_diag = getenv("XBAND_DEBUG") != NULL;
+	// 2nd concurrent instance OR an explicit diagnostic run: force the dummy
+	// audio driver (no audio thread to starve on Win11) + wall-clock pacing, and
+	// — for the diagnostic case — full UART/patch/FRED traces so a crash log
+	// captures exactly what the box did before the fault. User env still wins.
+	if (xband_second || xband_diag) {
 		if (!getenv("SDL_AUDIODRIVER"))      putenv("SDL_AUDIODRIVER=dummy");
 		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=60");
-		// Dummy audio has no audio thread to starve, so it is safe to trace here.
-		// Capture UART/patch/FRED activity so a crash log pinpoints what the box
-		// was doing (the 2nd instance is the consistent crasher during connect).
+	}
+	if (xband_diag) {
 		if (!getenv("XBAND_UART_TRACE"))  putenv("XBAND_UART_TRACE=1");
 		if (!getenv("XBAND_PATCH_TRACE")) putenv("XBAND_PATCH_TRACE=1");
 		if (!getenv("XBAND_FRED_TRACE"))  putenv("XBAND_FRED_TRACE=1");
@@ -514,7 +518,7 @@ int main(int argc, char ** argv)
 	// GUI-subsystem (-mwindows) builds have no console; route stderr to a per-instance
 	// logfile next to the exe in release mode (so crashes are diagnosable) or when
 	// explicitly debugging. Default (non-release): silent.
-	if (xband_release || getenv("XBAND_DEBUG")) {
+	if (xband_release || xband_diag) {
 		char *dir = get_exe_dir();
 		char logpath[1024];
 		snprintf(logpath, sizeof(logpath), "%s/blastem%s.log", dir ? dir : ".",
