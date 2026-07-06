@@ -729,7 +729,15 @@ static void map_native_address(m68k_context * context, uint32_t address, code_pt
 			opts->gen.ram_inst_sizes[slot][(final_off/2) & 511] = native_size;
 
 			//TODO: Deal with case in which end of instruction is in a different memory chunk
-			masked = (address + size - 1) & mem_chunk->mask;
+			// Must be chunk-relative like the start-marking above: XBAND code
+			// chunks have starts NOT aligned to (mask+1) (e.g. start=$210000,
+			// full-address mask), so without -start this indexed ram_code_flags
+			// with the raw address (up to ~$42F2D2>>14) while the bitmap only
+			// covers the summed chunk sizes — spraying |=bit writes hundreds of
+			// bytes past the allocation (heap corruption: random crashes at
+			// connect + corrupted save paths). Upstream never hit this because
+			// all its CODE chunks are start-aligned, making -start a no-op.
+			masked = (address + size - 1 - mem_chunk->start) & mem_chunk->mask;
 			final_off = masked + meta_off;
 			ram_flags_off = final_off >> (opts->gen.ram_flags_shift + 3);
 			context->ram_code_flags[ram_flags_off] |= 1 << ((final_off >> opts->gen.ram_flags_shift) & 7);

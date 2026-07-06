@@ -240,6 +240,32 @@ static LONG WINAPI xband_crash_handler(EXCEPTION_POINTERS *info)
 			(size_t)(jit_arena_cur - jit_arena_base) / (1024*1024));
 	}
 
+	// Module-relative RIP + short backtrace: module+offset is directly
+	// resolvable against objdump of the build, unlike raw ASLR'd addresses.
+	{
+		HMODULE exe = GetModuleHandleA(NULL);
+		fprintf(stderr, "  exe base = %p  RIP-exe = 0x%llX\n", (void*)exe,
+			(unsigned long long)(ctx->Rip - (ULONG_PTR)exe));
+		void *frames[14];
+		USHORT n = CaptureStackBackTrace(0, 14, frames, NULL);
+		for (USHORT i = 0; i < n; i++) {
+			HMODULE m = NULL;
+			GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+				GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[i], &m);
+			if (m) {
+				char name[MAX_PATH];
+				name[0] = 0;
+				GetModuleFileNameA(m, name, sizeof name);
+				const char *bn = name;
+				for (const char *p = name; *p; p++) if (*p == '\\' || *p == '/') bn = p + 1;
+				fprintf(stderr, "   #%-2u %s+0x%llX\n", i, bn,
+					(unsigned long long)((ULONG_PTR)frames[i] - (ULONG_PTR)m));
+			} else {
+				fprintf(stderr, "   #%-2u %p (jit/unknown)\n", i, frames[i]);
+			}
+		}
+	}
+
 	// Code bytes around RIP.
 	uint8_t code[64];
 	const uint8_t *base = (const uint8_t *)(ctx->Rip - 16);
