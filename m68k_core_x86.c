@@ -2519,11 +2519,17 @@ void nop_fill_or_jmp_next(code_info *code, code_ptr old_end, code_ptr next_inst)
 
 #define M68K_MAX_INST_SIZE (2*(1+2+2))
 
+// JIT churn telemetry (read by the [xband-jit] heartbeat in xband_sync.c)
+uint64_t m68k_stat_code_writes;
+uint64_t m68k_stat_code_write_hits;
+
 m68k_context * m68k_handle_code_write(uint32_t address, m68k_context * context)
 {
+	m68k_stat_code_writes++;
 	m68k_options * options = context->options;
 	uint32_t inst_start = get_instruction_start(options, address);
 	while (inst_start && (address - inst_start) < M68K_MAX_INST_SIZE) {
+		m68k_stat_code_write_hits++;
 		code_ptr dst = get_native_address(context->options, inst_start);
 		patch_for_retranslate(&options->gen, dst, options->retrans_stub);
 		inst_start = get_instruction_start(options, inst_start - 2);
@@ -2533,6 +2539,8 @@ m68k_context * m68k_handle_code_write(uint32_t address, m68k_context * context)
 
 void m68k_invalidate_code_range(m68k_context *context, uint32_t start, uint32_t end)
 {
+	extern uint64_t m68k_stat_invalidations;
+	m68k_stat_invalidations++;
 	m68k_options *opts = context->options;
 	native_map_slot *native_code_map = opts->gen.native_code_map;
 	memmap_chunk const *mem_chunk = find_map_chunk(start, &opts->gen, 0, NULL);
@@ -2603,7 +2611,14 @@ void init_m68k_opts(m68k_options * opts, memmap_chunk * memmap, uint32_t num_chu
 	opts->gen.clock_divider = clock_divider;
 	opts->gen.mem_ptr_off = offsetof(m68k_context, mem_pointers);
 	opts->gen.ram_flags_off = offsetof(m68k_context, ram_code_flags);
-	opts->gen.ram_flags_shift = 11;
+	// 16-byte code-flag granularity (upstream: 2KB). XBAND interleaves data
+	// and code densely (SRAM variables next to OS code, work-RAM stack next to
+	// the $F7FA dispatcher): with coarse pages, writing a hot variable that
+	// shares a page with a hot code block retranslates that block every frame
+	// — the monotonic JIT arena then fills its 512 MB within minutes. 16-byte
+	// lines make code/data collisions rare. Bitmap cost is trivial
+	// (total CODE space >> (4+3) ≈ 30 KB). All consumers derive sizes from this.
+	opts->gen.ram_flags_shift = 4;
 	for (int i = 0; i < 8; i++)
 	{
 		opts->dregs[i] = opts->aregs[i] = -1;

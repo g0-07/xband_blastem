@@ -675,6 +675,26 @@ static void xband_trans_addr_hit(genesis_context *gen, const char *why)
 	xband_set_here_latch(gen, x->kill & BIT_HERE_ASSERT ? 1 : 0, why);
 }
 
+// Mirror of the JIT write-handler's ram_code_flags test (backend_x86.c) for
+// the function-path SRAM writes below: only enter the (expensive, per-write
+// save/probe) m68k_handle_code_write when the target 256-byte region ever
+// contained translated code. Without this gate the XBAND OS's ~150k SRAM
+// variable writes per second each paid a retranslation probe, and in-game
+// writes next to hot code retranslated it every frame — the monotonic JIT
+// arena then filled its 512 MB within minutes (EXHAUSTED crash).
+static int xband_code_flagged(m68k_context *m68k, uint32_t address)
+{
+	cpu_options *opts = &m68k->options->gen;
+	uint32_t meta_off;
+	memmap_chunk const *chunk = find_map_chunk(address, opts, MMAP_CODE, &meta_off);
+	if (!chunk || !(chunk->flags & MMAP_CODE)) {
+		return 0;
+	}
+	uint32_t final_off = ((address - chunk->start) & chunk->mask) + meta_off;
+	return (m68k->ram_code_flags[final_off >> (opts->ram_flags_shift + 3)]
+		>> ((final_off >> opts->ram_flags_shift) & 7)) & 1;
+}
+
 static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 {
 	m68k_context *m68k = context;
@@ -723,8 +743,25 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 		// _VerifyHealthyDispatcher CRC then failed at series end → osDead →
 		// kMaintainOSState stripped → gGamePatchParams nulled → full reset
 		// instead of the rematch dialog (L7).
-		gen->save_storage[(address & 0xFFFF) ^ 1] = value;
-		m68k_handle_code_write(address, m68k);
+		// Value-compare gate: the OS refresh-copies blocks over its own code
+		// region every frame (e.g. pc=$222C32 rewriting $208+). Identical
+		// bytes = identical code — only a REAL change may trigger the
+		// retranslation probe, otherwise the monotonic JIT arena refills
+		// with retranslations of unchanged blocks (512 MB in minutes).
+		{
+			uint8_t *slot = &((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
+			uint8_t old = *slot;
+			*slot = value;
+			if (old != value && xband_code_flagged(m68k, address)) {
+				static int collision_logged;
+				if (collision_logged < 24) {
+					collision_logged++;
+					fprintf(stderr, "[xband-codewrite] b @$%06X (pc=$%06X) $%02X->$%02X\n",
+						address, m68k->last_prefetch_address, old, value);
+				}
+				m68k_handle_code_write(address, m68k);
+			}
+		}
 		// Per-write safe-RAM-mirror invalidation removed — was generating
 		// JIT garbage on every patch-install byte, exhausting the arena.
 		// We rely on the bulk m68k_invalidate_code_range() in
@@ -756,9 +793,24 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 	           (x->here_latch && (x->control & BIT_ROM_HI) && address < 0x200000) ||
 	           (x->here_latch && address >= 0x200000 && !(x->control & BIT_ROM_HI))) {
 		// Zero-page mirror write side + latch gating — see byte variant.
-		gen->save_storage[address & 0xFFFE] = value;
-		gen->save_storage[(address & 0xFFFE) | 1] = value >> 8;
-		m68k_handle_code_write(address, m68k);
+		// Value-compare gate — see byte variant.
+		{
+			uint8_t *lo = &((uint8_t *)gen->save_storage)[address & 0xFFFE];
+			uint8_t *hi = &((uint8_t *)gen->save_storage)[(address & 0xFFFE) | 1];
+			uint8_t oldlo = *lo, oldhi = *hi;
+			*lo = value;
+			*hi = value >> 8;
+			if ((oldlo != (uint8_t)value || oldhi != (uint8_t)(value >> 8))
+			    && xband_code_flagged(m68k, address)) {
+				static int collision_logged;
+				if (collision_logged < 24) {
+					collision_logged++;
+					fprintf(stderr, "[xband-codewrite] w @$%06X (pc=$%06X) $%02X%02X->$%04X\n",
+						address, m68k->last_prefetch_address, oldhi, oldlo, value);
+				}
+				m68k_handle_code_write(address, m68k);
+			}
+		}
 		return context;
 	}
 	// Silently drop (see byte variant for rationale).

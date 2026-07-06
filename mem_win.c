@@ -42,6 +42,13 @@ static uint8_t *jit_arena_base = NULL;
 static uint8_t *jit_arena_cur  = NULL;
 static uint8_t *jit_arena_end  = NULL;
 
+// Telemetry: current arena fill for the periodic [xband-jit] heartbeat —
+// the arena is a monotonic allocator, so runaway retranslation is fatal.
+size_t xband_jit_arena_used(void)
+{
+	return jit_arena_base ? (size_t)(jit_arena_cur - jit_arena_base) : 0;
+}
+
 void * alloc_code(size_t *size)
 {
 	*size += PAGE_SIZE - (*size & (PAGE_SIZE - 1));

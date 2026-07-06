@@ -301,6 +301,38 @@ static int xs_recv_all(uint8_t *buf, int len, const char *what)
 
 void xband_sync_tick(void)
 {
+	// JIT churn telemetry — the 512 MB code arena is a monotonic allocator,
+	// so runaway retranslation is fatal (EXHAUSTED after minutes). One line
+	// every ~30s tracks growth and what drives it: tr = instructions mapped,
+	// inv = invalidate_code_range calls, cw = code-write hits (write into a
+	// page flagged as containing translated code). Runs regardless of tunnel.
+	{
+		extern uint64_t m68k_stat_translations, m68k_stat_invalidations,
+			m68k_stat_code_writes, m68k_stat_code_write_hits;
+#ifdef _WIN32
+		extern size_t xband_jit_arena_used(void);
+		size_t used_mb = xband_jit_arena_used() >> 20;
+#else
+		size_t used_mb = 0;
+#endif
+		static uint64_t frames, last_tr, last_inv, last_cw, last_cwh;
+		if ((++frames % 1800) == 0) {
+			fprintf(stderr, "[xband-jit] used=%zuMB  tr=%llu(+%llu)  inv=%llu(+%llu)  cw=%llu(+%llu, hits +%llu)\n",
+				used_mb,
+				(unsigned long long)m68k_stat_translations,
+				(unsigned long long)(m68k_stat_translations - last_tr),
+				(unsigned long long)m68k_stat_invalidations,
+				(unsigned long long)(m68k_stat_invalidations - last_inv),
+				(unsigned long long)m68k_stat_code_writes,
+				(unsigned long long)(m68k_stat_code_writes - last_cw),
+				(unsigned long long)(m68k_stat_code_write_hits - last_cwh));
+			last_tr = m68k_stat_translations;
+			last_inv = m68k_stat_invalidations;
+			last_cw = m68k_stat_code_writes;
+			last_cwh = m68k_stat_code_write_hits;
+		}
+	}
+
 	if (g_mode == XS_MODE_OFF) return;
 
 	// Establish peer connection lazily so neither side stalls startup.

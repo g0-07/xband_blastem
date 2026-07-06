@@ -709,10 +709,15 @@ uint32_t get_instruction_start(m68k_options *opts, uint32_t address)
 	return address;
 }
 
+// JIT churn telemetry (read by the [xband-jit] heartbeat in xband_sync.c)
+uint64_t m68k_stat_translations;
+uint64_t m68k_stat_invalidations;
+
 static void map_native_address(m68k_context * context, uint32_t address, code_ptr native_addr, uint8_t size, uint8_t native_size)
 {
 	m68k_options * opts = context->options;
 	native_map_slot * native_code_map = opts->gen.native_code_map;
+	m68k_stat_translations++;
 	uint32_t meta_off;
 	memmap_chunk const *mem_chunk = find_map_chunk(address, &opts->gen, MMAP_CODE, &meta_off);
 	if (mem_chunk) {
