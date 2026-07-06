@@ -614,26 +614,43 @@ static void xband_apply_soft(genesis_context *gen)
 // flippable region. Callers are always at a safe spot (transAddr access
 // runs from $3C0xxx or through the zpexec hook; exception decode happens
 // between JIT blocks).
-static void xband_set_here_latch(genesis_context *gen, uint8_t new_here, const char *why)
+// Transition modes for the HERE depth counter (statusbits bits 2:0; the
+// latch itself is depth > 0). Derived from SSF2's comein/goaway arithmetic:
+//  - HERE_EXCEPTION_PUSH: exception decode with kDecExcept armed pushes a
+//    new HERE level (the Line-A/TRAP call-gate entry).
+//  - HERE_ASSERT (transAddr hit, kHereAssert=1): from the game (depth 0)
+//    this ENTERS HERE (mapos); from a nested level (depth >= 2) it unwinds
+//    one level while staying HERE (goaway1's fixsh1lp loop). At depth 1 it
+//    stays put.
+//  - HERE_DEASSERT (transAddr hit, kHereAssert=0): unwind one level toward
+//    the game (mapgame / goaway's fixsh0lp + ganot1).
+#define HERE_DEASSERT       0
+#define HERE_ASSERT         1
+#define HERE_EXCEPTION_PUSH 2
+
+static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char *why)
 {
 	xband *x = gen->extra;
-	// HERE nesting depth (statusbits bits 2:0): every assert increments,
-	// every deassert decrements, the latch itself is (depth > 0). Repeated
-	// same-direction hits MUST still count — SSF2's goaway unwinds exactly
-	// (current - entry-depth) levels through repeated kill+magicAddr hits
-	// and reads the depth back through statusbits ($3BC0FB).
-	if (new_here) {
+	switch (mode) {
+	case HERE_EXCEPTION_PUSH:
 		if (x->here_depth < 7) {
 			x->here_depth++;
 		}
-	} else if (x->here_depth) {
-		x->here_depth--;
+		break;
+	case HERE_ASSERT:
+		x->here_depth = x->here_depth >= 2 ? x->here_depth - 1 : 1;
+		break;
+	default:
+		if (x->here_depth) {
+			x->here_depth--;
+		}
+		break;
 	}
 	uint8_t effective = x->here_depth > 0;
 	if (x->here_latch == effective) {
 		return; // depth bookkeeping done; mapping unchanged
 	}
-	new_here = effective;
+	uint8_t new_here = effective;
 	// errorRecover entry (mapos at $3C1A40): dump the MK2 patch's own error
 	// diagnostics. patchVars live in the $3C0000 window backed by
 	// gen->save_storage; base = live a5 (errorRecover runs with a5 -> patch
@@ -713,7 +730,7 @@ static void xband_trans_addr_hit(genesis_context *gen, const char *why)
 {
 	xband *x = gen->extra;
 	xband_apply_soft(gen);
-	xband_set_here_latch(gen, x->kill & BIT_HERE_ASSERT ? 1 : 0, why);
+	xband_set_here_latch(gen, x->kill & BIT_HERE_ASSERT ? HERE_ASSERT : HERE_DEASSERT, why);
 }
 
 // Mirror of the JIT write-handler's ram_code_flags test (backend_x86.c) for
@@ -1147,7 +1164,7 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// chain into game code at low addresses (validated working).
 		if (address >= 0x08 && address < 0x30 && !x->here_latch &&
 		    (x->kill & 0x04) && x->regs[KVTABLE_L_OFF]) {
-			xband_set_here_latch(gen, 1, "DecExcept error-vector fetch");
+			xband_set_here_latch(gen, HERE_EXCEPTION_PUSH, "DecExcept error-vector fetch");
 		}
 		// Trace exception-vector fetches in patch context (game patch
 		// installed = vtable set). Shows which exception fires inside a
@@ -1586,11 +1603,13 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 		// keep it at 0; comein/goaway store and diff it, 0==0 is
 		// consistent).
 		if (offset == 0x7D) {
-			// kaddrstatusH: bit 7 = the HERE latch (the actual state, not the
-			// kHereAssert request bit), bits 2:0 = HERE nesting depth. SSF2's
-			// comein/goaway do depth arithmetic on this; the old constant
-			// readback hung the box at game start.
-			uint8_t sb = (x->here_latch ? 0x80 : 0x00) | (x->here_depth & 7);
+			// kaddrstatusH: bit 7 = "came from HERE" (depth >= 2 — the level
+			// below the current one was already HERE), bits 2:0 = the HERE
+			// nesting depth. SSF2's goaway picks its return direction from
+			// bit 7: 0 -> unwind to the game (goaway), 1 -> unwind within
+			// HERE (goaway1). Bit 7 = latch would send every game-hook
+			// return through goaway1 and strand the box in HERE.
+			uint8_t sb = (x->here_depth >= 2 ? 0x80 : 0x00) | (x->here_depth & 7);
 			static int sb_log = 0;
 			if (sb_log < 10) {
 				sb_log++;
