@@ -243,6 +243,28 @@ static void xband_recompute_mempointers(genesis_context *gen)
 	// its own ctl=$16 write and the flip lands exactly on the
 	// `jmp magicAddr.w` RTE.
 	int game_time = !x->view_here && x->game_cart;
+	// chunk[1] ($10000-$200000) carries MMAP_AUX_BUFF: when its mem_pointer
+	// is NULL (banking / non-standard safe-ROM window force the function
+	// path for RUNTIME reads), the JIT still needs a BUFFER to DECODE
+	// instructions from at translate time. That buffer must match the mode:
+	//   boot/OS   -> cart_space (XBAND ROM executes here)
+	//   game-time -> game_cart  (the game's own code, e.g. SSF2's object
+	//                routine at $30A46, lives here — bank 0 is flat)
+	// A static cart_space buffer fed the decoder XBAND-ROM padding (zeros)
+	// for game code, so SSF2's scheduler translated a zero run from $30A46
+	// straight into the sprite data at $33xxx and executed garbage until an
+	// address error hit the (unmapped) OS handler. Swap it per mode and
+	// invalidate chunk[1] when it changes so no stale zero-decoded block
+	// survives. (Banked windows above $80000 still decode bank-0 bytes;
+	// acceptable — bank-0 code is the common path and this unblocks it.)
+	if (gen->m68k->options) {
+		memmap_chunk *mm = (memmap_chunk *)gen->m68k->options->gen.memmap;
+		void *want = game_time ? (void *)x->game_cart : (void *)x->cart_space;
+		if (mm && mm[1].buffer != want) {
+			mm[1].buffer = want;
+			m68k_invalidate_code_range(gen->m68k, 0x10000, 0x200000);
+		}
+	}
 	if (game_time) {
 		// A non-standard safe-ROM window (below the static $300000 chunk[4],
 		// e.g. SSF2/Shell's $180000) must be served by the function path —
@@ -1362,6 +1384,21 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// parks, and that release belongs to the next handler anyway.
 		if (address == 0x78) {
 			xband_sync_release_pending();
+			// Log the VBL vector value the CPU is about to fetch — if it
+			// carries a spurious high nibble ($00033EEA vs $00003EEA) the
+			// VBL runs \$30000 too high (the $33F02 wild code). Compare the
+			// save_storage vector against the game cart's original.
+			static int vlog = 0;
+			uint16_t *ss = (uint16_t *)gen->save_storage;
+			uint32_t vv = ((uint32_t)ss[0x78 >> 1] << 16) | ss[0x7A >> 1];
+			if (vlog < 6 || (vv & 0xFF0000)) {
+				if (vlog < 40) {
+					vlog++;
+					fprintf(stderr, "[xband-vbl78] vector $78 = $%08X (view=%d ctl=$%02X)\n",
+						vv, x->view_here, x->control);
+					fflush(stderr);
+				}
+			}
 		}
 		return ((uint16_t *)gen->save_storage)[address >> 1];
 	}
@@ -2045,6 +2082,34 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 			}
 			if ((zaddr & ~1u) == (ztrans & ~1u)) {
 				xband_trans_addr_hit(zgen, "transAddr execute (jmp magicAddr)");
+				// The RTE at the aliased magicAddr ($3C00FE) is about to pop
+				// the [SR][PC.l] frame goaway/comein built. Log it whenever
+				// the popped PC has a nonzero high word — that is exactly the
+				// $00033F02 wild return we are hunting. A7 lives in work RAM.
+				m68k_context *zm = zgen->m68k;
+				if (zgen->work_ram && (zm->aregs[7] & 0xFF0000) == 0xFF0000) {
+					uint8_t *wr = (uint8_t *)zgen->work_ram;
+					uint32_t a7 = zm->aregs[7];
+					#define TW(o) ((uint16_t)((wr[((a7+(o))&0xFFFF)^1]<<8)|wr[((a7+(o)+1)&0xFFFF)^1]))
+					uint16_t sr = TW(0);
+					uint32_t pc = ((uint32_t)TW(2) << 16) | TW(4);
+					static int mlog = 0;
+					// Log corrupt-high-word frames AND any VBL-chain target
+					// ($3E00-$3F80 = gameVBLAddr region) — catches the
+					// real78 -> $3EEA hand-off whether it lands clean or
+					// $30000 too high.
+					int is_vbl = ((pc & 0xFFFF) >= 0x3E00 && (pc & 0xFFFF) <= 0x3F80);
+					if (((pc & 0xFF0000) || is_vbl) && mlog < 20) {
+						mlog++;
+						fprintf(stderr, "[xband-magic] RTE frame: A7=$%06X SR=$%04X PC=$%08X (a0=$%08X a1=$%08X d0=$%08X)\n",
+							a7, sr, pc, zm->aregs[0], zm->aregs[1], zm->dregs[0]);
+						fprintf(stderr, "  stack A7-8..A7+16:");
+						for (int o = -8; o <= 16; o += 2) fprintf(stderr, " %04X", TW(o));
+						fprintf(stderr, "\n");
+						fflush(stderr);
+					}
+					#undef TW
+				}
 			}
 			zgen->m68k->last_prefetch_address = 0x3C0000 | zaddr;
 			return get_native_address_trans(zgen->m68k, 0x3C0000 | zaddr);

@@ -202,6 +202,14 @@ void jump_m68k_abs(m68k_options * opts, uint32_t address)
 			jmp_r(code, opts->gen.scratch1);
 			return;
 		}
+		// XBAND diag: a STATIC jmp target in the death zone is deferred and
+		// translated directly (bypassing native_addr_and_sync / the jump
+		// ring). Log it — this names the wild jmp target computed at
+		// translate time (the +$30000 branch we are hunting).
+		if (address >= 0x30000 && address < 0x40000) {
+			fprintf(stderr, "[xband-defer] jmp_abs target $%06X deferred\n", address);
+			fflush(stderr);
+		}
 		opts->gen.deferred = defer_address(opts->gen.deferred, address, code->cur + 1);
 		//dummy address to be replaced later, make sure it generates a 4-byte displacement
 		dest_addr = code->cur + 256;
@@ -716,6 +724,11 @@ uint64_t m68k_stat_invalidations;
 // One-shot wild-jump trap: first translation inside the SSF2 death zone
 // dumps registers + stack — catches the culprit return address at ENTRY
 // instead of after garbage execution. Zone set via XBAND_TRAP_ZONE=lo,hi.
+// Set by translate_m68k_stream to the address that started the current
+// translation stream — the zone check reports it so a fall-through entry
+// into the wild data names the block it fell through from.
+uint32_t xband_cur_stream_start;
+
 static void xband_trap_zone_check(m68k_context *context, uint32_t address)
 {
 	static uint32_t zone_lo = 1, zone_hi = 0; // disabled until parsed
@@ -735,7 +748,8 @@ static void xband_trap_zone_check(m68k_context *context, uint32_t address)
 		return;
 	}
 	fired = 1;
-	fprintf(stderr, "[xband-zone] FIRST translation at $%06X\n", address);
+	fprintf(stderr, "[xband-zone] FIRST translation at $%06X (stream started $%06X)\n",
+		address, xband_cur_stream_start);
 	fprintf(stderr, "  Dn:");
 	for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->dregs[i]);
 	fprintf(stderr, "\n  An:");
@@ -1058,14 +1072,11 @@ static void translate_m68k(m68k_context *context, m68kinst * inst)
 	}
 	
 	//log_address(&opts->gen, inst->address, "M68K: %X @ %d\n");
-	if (
-		(inst->src.addr_mode > MODE_AREG && inst->src.addr_mode < MODE_IMMEDIATE) 
-		|| (inst->dst.addr_mode > MODE_AREG && inst->dst.addr_mode < MODE_IMMEDIATE)
-		|| (inst->op == M68K_BCC && (inst->src.params.immed & 1))
-	) {
-		//Not accurate for all cases, but probably good enough for now
-		m68k_set_last_prefetch(opts, inst->address + inst->bytes);
-	}
+	// XBAND diag: unconditionally record each instruction's end address at
+	// runtime so last_prefetch_address names the instruction that jumped to
+	// an untranslated target (the wild-jump source). The stock code only set
+	// it for memory-mode ops, leaving it stale across register jmps/rts.
+	m68k_set_last_prefetch(opts, inst->address + inst->bytes);
 	impl_info * info = m68k_impls + inst->op;
 	if (info->itype == RAW_FUNC) {
 		info->impl.raw(opts, inst);
@@ -1107,6 +1118,14 @@ void translate_m68k_stream(uint32_t address, m68k_context * context)
 	if(get_native_address(opts, address)) {
 		return;
 	}
+	extern uint32_t xband_cur_stream_start;
+	xband_cur_stream_start = address;
+	// XBAND diag: any stream translation starting in the death zone — names
+	// the entry (deferred branch target or fall-through) into the wild data.
+	if (address >= 0x30000 && address < 0x40000) {
+		fprintf(stderr, "[xband-stream] translate_m68k_stream start $%06X\n", address);
+		fflush(stderr);
+	}
 	uint16_t *encoded, *next;
 	do {
 		if (opts->address_log) {
@@ -1132,7 +1151,26 @@ void translate_m68k_stream(uint32_t address, m68k_context * context)
 				instbuf.src.params.immed = *encoded;
 			}
 			uint16_t m68k_size = (next-encoded)*2;
+			uint32_t prev_address = address;
 			address += m68k_size;
+			// XBAND diag: catch the exact instruction whose fall-through or
+			// size advance carries the stream INTO the death zone — names
+			// the mis-decoded terminal (or the run-past) that starts the
+			// wild translation.
+			if (address >= 0x30000 && address < 0x40000 &&
+			    (prev_address < 0x30000 || prev_address >= 0x40000)) {
+				fprintf(stderr, "[xband-fallthru] ENTER $30000 window: prev=$%06X op=%d size=%u -> $%06X (stream $%06X)\n",
+					prev_address, instbuf.op, m68k_size, address, xband_cur_stream_start);
+				fflush(stderr);
+			}
+			// Also: is this deferred-block entry itself starting in-zone?
+			// (outer-loop address set from deferred->address). Logged once
+			// per distinct prev to keep it terse.
+			static uint32_t last_zone_prev;
+			if (prev_address >= 0x30000 && prev_address < 0x40000 &&
+			    prev_address != last_zone_prev && instbuf.op != 0) {
+				last_zone_prev = prev_address;
+			}
 			//char disbuf[1024];
 			//m68k_disasm(&instbuf, disbuf);
 			//printf("%X: %s\n", instbuf.address, disbuf);
@@ -1147,6 +1185,15 @@ void translate_m68k_stream(uint32_t address, m68k_context * context)
 		process_deferred(&opts->gen.deferred, context, (native_addr_func)get_native_from_context);
 		if (opts->gen.deferred) {
 			address = opts->gen.deferred->address;
+			// XBAND diag: a deferred block entry in the death window — this
+			// is the branch/jump target (Bcc/dbcc/bsr/jmp) that was queued
+			// while translating from xband_cur_stream_start and now starts
+			// an in-zone stream. Names the mis-targeted transfer.
+			if (address >= 0x30000 && address < 0x40000) {
+				fprintf(stderr, "[xband-deferentry] deferred block $%06X (root stream $%06X)\n",
+					address, xband_cur_stream_start);
+				fflush(stderr);
+			}
 		}
 	} while(opts->gen.deferred);
 }
