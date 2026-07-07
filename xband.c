@@ -424,18 +424,8 @@ static void update_control(genesis_context *gen, uint8_t value)
 	// instruction stream ("machine freeze" / black-screen regressions).
 	if ((value & 0x10) && !(old & 0x10)) {
 		// Safe-RAM alias may have been populated since the JIT cached
-		// zero-filled translations there during boot — flush it. But ONLY
-		// when the write comes from outside the window: with the IRQ/TRAP
-		// depth pushes in place, goaway drops ctl to $06 on every handler
-		// exit and comein restores $16 on every entry — and comein itself
-		// executes at $3C0Axx. Flushing here would re-translate the whole
-		// patch window 60+ times per second and clobber the very block
-		// that is executing. Boot/install write ctl from low/OS PCs, which
-		// is the only case the flush was ever needed for.
-		uint32_t wpc = gen->m68k ? gen->m68k->last_prefetch_address : 0;
-		if (wpc < 0x3C0000 || wpc >= 0x400000) {
-			m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
-		}
+		// zero-filled translations there during boot — flush it.
+		m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
 	}
 	// Snapshot dump on first kEnFixedInternal transition — kept for
 	// regression diagnostics; tiny overhead since it fires once.
@@ -1267,17 +1257,15 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// (the first push set the latch, which then swallowed the second);
 		// without it the depth climbed +2/-1 per call gate ($82/$83/$84
 		// statusbits progression) until the arithmetic broke.
-		uint8_t vec_push = 0;
-		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF] && !(address & 2)) {
-			if (address >= 0x08 && address < 0x30) {
-				vec_push = 1;
-			} else if (m68k->int_ack &&
-			           address == 0x60u + 4u * (uint32_t)(m68k->int_ack & 7u)) {
-				vec_push = 1;
-			} else if (address >= 0x80 && address < 0xC0) {
-				vec_push = 1;
-			}
-		}
+		// REVERTED to pre-session behavior: only ERROR vectors $08-$2F flip,
+		// gated on !here_latch. IRQ ($60-$7C) and TRAP ($80-$BC) pushes were
+		// added mid-session to chase the SSF2 wild jump, but the real cause
+		// was the chunk[1] zero-decode (fixed separately); pushing depth on
+		// every gameplay VBL/TRAP drifted MK2's comein/goaway accounting and
+		// broke 2-instance GameTalk matchmaking.
+		uint8_t vec_push = (address >= 0x08 && address < 0x30 &&
+		                    !x->here_latch && (x->kill & 0x04) &&
+		                    x->regs[KVTABLE_L_OFF]);
 		if (vec_push) {
 			// Vector number in the log: #2 bus error, #3 address error,
 			// #4 illegal, #5 div0, #10 Line-A — tells stray exceptions
