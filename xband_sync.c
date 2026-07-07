@@ -301,6 +301,19 @@ static int xs_recv_all(uint8_t *buf, int len, const char *what)
 
 void xband_sync_tick(void)
 {
+	// XBAND diag: periodic VRAM+CRAM snapshot (XBAND_DUMP_VRAM=path) for
+	// tile-corruption forensics — grep the garbage tile bytes in game_cart/
+	// cart_space/save_storage to identify which read path fed the VDP.
+	{
+		const char *vp = getenv("XBAND_DUMP_VRAM");
+		if (vp) {
+			static unsigned vd_frames;
+			if ((++vd_frames % 300) == 0) {
+				extern void xband_dump_vram(const char *path);
+				xband_dump_vram(vp);
+			}
+		}
+	}
 	// JIT churn telemetry — the 512 MB code arena is a monotonic allocator,
 	// so runaway retranslation is fatal (EXHAUSTED after minutes). One line
 	// every ~30s tracks growth and what drives it: tr = instructions mapped,

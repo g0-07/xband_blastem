@@ -259,15 +259,23 @@ uint16_t read_dma_value(uint32_t address)
 	// from there collides with the XBAND overlay and reads regs/patch instead
 	// of tile data (the checkerboard corruption).
 	if (getenv("XBAND_DMA_TRACE")) {
-		uint32_t ba = address * 2;
-		static uint32_t lo=0xFFFFFFFF, hi=0, overlay_hits=0, calls=0;
+		// Histogram of DMA source reads per 512 KB cart window ($0-$400000,
+		// wins[8]) + the FRED/patch overlay ($3BC000-$400000) + everything
+		// else (RAM etc.). Dumped every 16 K reads — shows exactly which
+		// windows the stage-tile DMA pulls from.
+		uint32_t ba = (address * 2) & 0xFFFFFF;
+		static uint32_t wins[8], overlay_hits, other, calls;
 		calls++;
-		if (ba < lo) lo = ba;
-		if (ba > hi) hi = ba;
-		if (ba >= 0x3BC000 && ba < 0x400000) overlay_hits++;
+		if (ba < 0x400000) {
+			wins[ba >> 19]++;
+			if (ba >= 0x3BC000) overlay_hits++;
+		} else {
+			other++;
+		}
 		if ((calls & 0x3FFF) == 0) {
-			fprintf(stderr, "[xband-dma] src range $%06X..$%06X overlay($3BC000-$400000)_hits=%u calls=%u\n",
-				lo, hi, overlay_hits, calls);
+			fprintf(stderr, "[xband-dma] w0=%u w1=%u w2=%u w3=%u w4=%u w5=%u w6=%u w7=%u overlay=%u other=%u\n",
+				wins[0], wins[1], wins[2], wins[3], wins[4], wins[5], wins[6], wins[7],
+				overlay_hits, other);
 			fflush(stderr);
 		}
 	}

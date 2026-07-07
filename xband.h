@@ -117,6 +117,12 @@ typedef struct {
 	// save ($3EBE) mangled it afterwards.
 	struct { uint8_t vec; uint16_t sr; uint32_t pc, a7, lpf; } push_ring[16];
 	unsigned push_ring_n;
+	// One HERE push per interrupt-ack episode: int_ack stays set from the
+	// JIT's vector read until the next sync, so an early GET78 (`move.l
+	// $78.w,a0` — MK2's GameTalk handlers rotate vectors right in the VBL
+	// prologue) would match the autovector guard again and double-push.
+	// Set on the push, cleared whenever the hook sees int_ack == 0.
+	uint8_t irq_push_consumed;
 } xband;
 
 uint8_t xband_detect(uint8_t *rom, uint32_t rom_size);

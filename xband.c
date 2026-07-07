@@ -243,6 +243,10 @@ static void xband_recompute_mempointers(genesis_context *gen)
 	// its own ctl=$16 write and the flip lands exactly on the
 	// `jmp magicAddr.w` RTE.
 	int game_time = !x->view_here && x->game_cart;
+	// chunk[7] ($3C0000-$400000) data accesses must ALWAYS take the
+	// function path (the kEnFixedInternal gate lives in xband_fixed_*);
+	// its ptr_index must never be populated.
+	gen->m68k->mem_pointers[5] = NULL;
 	// chunk[1] ($10000-$200000) carries MMAP_AUX_BUFF: when its mem_pointer
 	// is NULL (banking / non-standard safe-ROM window force the function
 	// path for RUNTIME reads), the JIT still needs a BUFFER to DECODE
@@ -355,15 +359,15 @@ static inline uint32_t xband_game_addr(xband *x, uint32_t address)
 	if (!x->ssf2_banking || (address & 0x3FFFFF) < 0x80000) {
 		return address;
 	}
-	// Sega/SSF2 mapper: each 512 KB window ($80000-aligned) is backed by
-	// cart + bank_reg * 0x40000 (256 KB granularity — banks overlap), NOT
-	// bank * 0x80000. Matches BlastEm's stock sega_mapper.c
-	// (write_bank_reg_w: `cart + 0x40000*value`), which renders SSF2 cleanly.
-	// The old `bank << 19` doubled every banked address → wrong ROM region →
-	// full-screen tile garbage. Use `+` not `|`: the 512 KB window offset
-	// (bit 18 set for the upper half) must carry into the 256 KB-granular
-	// bank base.
-	return (uint32_t)x->ssf2_banks[(address >> 19) & 7] * 0x40000 + (address & 0x7FFFF);
+	// Sega/SSF2 mapper: each 512 KB window is backed by bank_reg * 512 KB.
+	// CAREFUL reading sega_mapper.c: `gen->cart + 0x40000*value` is
+	// uint16_t* POINTER arithmetic — 0x40000 WORDS = 0x80000 BYTES = 512 KB
+	// per bank value. This function works in BYTE addresses, so the correct
+	// equivalent is `bank << 19`. (A misread of that line as 256 KB/bank
+	// halved every banked data read — identity banks stopped being identity,
+	// the 68k sound code read its song table from the wrong ROM half and fed
+	// the Z80 a garbage bank ($19F -> $CF8000) -> the $7F2C freeze.)
+	return ((uint32_t)x->ssf2_banks[(address >> 19) & 7] << 19) | (address & 0x7FFFF);
 }
 
 // FRED safe-ROM window: kEnSafeRom (ctl bit $02) overlays the
@@ -1293,15 +1297,48 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// (the first push set the latch, which then swallowed the second);
 		// without it the depth climbed +2/-1 per call gate ($82/$83/$84
 		// statusbits progression) until the arithmetic broke.
-		// REVERTED to pre-session behavior: only ERROR vectors $08-$2F flip,
-		// gated on !here_latch. IRQ ($60-$7C) and TRAP ($80-$BC) pushes were
-		// added mid-session to chase the SSF2 wild jump, but the real cause
-		// was the chunk[1] zero-decode (fixed separately); pushing depth on
-		// every gameplay VBL/TRAP drifted MK2's comein/goaway accounting and
-		// broke 2-instance GameTalk matchmaking.
-		uint8_t vec_push = (address >= 0x08 && address < 0x30 &&
-		                    !x->here_latch && (x->kill & 0x04) &&
-		                    x->regs[KVTABLE_L_OFF]);
+		// Exception-decode HERE pushes, two classes:
+		//  $08-$2F error vectors + call gates — original validated behavior
+		//           (gated on !here_latch, as ever).
+		//  $60-$7C IRQ autovectors — ONLY the true interrupt entry (int_ack
+		//           holds the level exactly across the JIT's vector read;
+		//           GET78/save78 data reads never match), first word only
+		//           (a vector fetch is a long read = two word reads).
+		// The IRQ push is what makes the shell's VBL contract work: comein
+		// records depth 1, goaway's `cmpi #1,statusbits` then DROPS ctl to
+		// $06 on exit — and ctl=$06 is what un-decodes the $3C0000
+		// kEnFixedInternal window so SSF2's decompressor reads its banked
+		// window-7 graphics (ROM) instead of XBAND SRAM. Without it ctl
+		// stays $16 forever and every $3C0000+ game read returns SRAM ->
+		// full-screen tile garbage. TRAP vectors ($80-$BC) are NOT pushed:
+		// that variant took down MK2's 2-instance GameTalk (vec#38 storms in
+		// the crash ring); MK2's game-time TRAP gates run fine without it.
+		if (!m68k->int_ack) {
+			x->irq_push_consumed = 0; // episode over — re-arm the IRQ push
+		}
+		uint8_t vec_push = 0;
+		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF] && !(address & 2)) {
+			if (address >= 0x08 && address < 0x30 && !x->here_latch) {
+				vec_push = 1;
+			} else if (x->ssf2_banking &&
+			           m68k->int_ack && !x->irq_push_consumed &&
+			           address == 0x60u + 4u * (uint32_t)(m68k->int_ack & 7u)) {
+				// First $78-region read of this ack episode = the actual
+				// vector fetch. Later reads (GET78 in the handler prologue,
+				// before any sync clears int_ack) must NOT push again.
+				// INTERIM ssf2_banking gate: SSF2 NEEDS the IRQ push (its
+				// goaway only drops ctl to $06 — un-decoding the $3C0000
+				// window over its banked window-7 graphics — at depth 1),
+				// but MK2's 2-instance GameTalk dies with it (register-
+				// garbage cascades at $6204E5/$DFFFFE even with the episode
+				// guard; its gametalk VBL exits don't unwind the pushed
+				// depth). Until that unwind is understood, only banked
+				// carts get the push — MK2 keeps its long-validated no-push
+				// behavior.
+				vec_push = 1;
+				x->irq_push_consumed = 1;
+			}
+		}
 		if (vec_push) {
 			// Vector number in the log: #2 bus error, #3 address error,
 			// #4 illegal, #5 div0, #10 Line-A — tells stray exceptions
@@ -1443,11 +1480,18 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		if (xband_safe_rom_hit(x, address)) {
 			// XBAND ROM overlaid on the cart bus; offset = address within
 			// the 512 KB-aligned window (chunk[4]'s mask semantics).
+			// Diag: SSF2's battle-stage tiles live at ROM $180000-$1FFFFF —
+			// exactly where its patch parks this window (myrombase). If the
+			// game (or VDP DMA) reads stage data through here it gets XBAND
+			// ROM bytes -> corrupt background layer. Log a histogram.
 			static int srw_log = 0;
-			if (srw_log < 8) {
+			static uint32_t srw_count = 0;
+			srw_count++;
+			if (srw_log < 8 || (srw_count & 0xFFF) == 0) {
 				srw_log++;
-				fprintf(stderr, "[xband-srom] game-time window hit @$%06X (pc=$%06X)\n",
-					address, m68k->last_prefetch_address);
+				fprintf(stderr, "[xband-srom] game-time window hit @$%06X (pc=$%06X, total=%u)\n",
+					address, m68k->last_prefetch_address, srw_count);
+				fflush(stderr);
 			}
 			return x->cart_space[(address & 0x7FFFF) >> 1];
 		}
@@ -1891,12 +1935,125 @@ static uint16_t xband_reg_read_w(uint32_t address, void *context)
 	return value;
 }
 
+/* FRED fixed-internal window $3C0000-$3FFFFF.
+ *
+ * On real hardware this 64 KB XBAND-SRAM alias (mirrored 4x over 256 KB) is
+ * only DECODED while ctl.kEnFixedInternal ($10) is set — the shell patches
+ * run their handlers with ctl=$16 (comein) and drop to ctl=$06 on the final
+ * goaway, at which point the raw cart bus shows through. That matters for
+ * SSF2: its patch parks the game's SSF window 7 ($380000-$3FFFFF) over ROM
+ * banks 7/8, so the game's own graphics decompressor reads stage/char tiles
+ * through $3C0000-$3FFFFF (= ROM $440000+). A statically-mapped SRAM here
+ * fed it FRED bytes instead -> full-screen tile garbage (MK2 is 3 MB and
+ * never reads above $300000, which is why this stayed invisible).
+ *
+ * The register block at $3BC000 stays ALWAYS decoded ("kDefaultInternal"):
+ * the OS reads VCnt/UART during boot/CheckCart with ctl=$04 (bit $10 clear),
+ * so gating it the same way would regress those phases. Only this RAM
+ * window carries the kEnFixedInternal name/gate. (The 16 KB register hole
+ * inside SSF2's window-7 graphics remains — revisit only if residual
+ * corruption shows in that exact stripe.)
+ *
+ * OS view (view_here=1) always sees the SRAM — the OS runs with its own
+ * mapping and the install path writes patch code here.
+ */
+static uint16_t xband_fixed_read_w(uint32_t address, void *context)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+		// diag: count game-view cart-passthrough reads (gate ctl bit clear)
+		static unsigned n1; if (((++n1) & 0x3FFF) == 1)
+			fprintf(stderr, "[xband-fixed] cart-passthrough reads=%u (last @$%06X ctl=$%02X)\n", n1, address, x->control);
+		return x->game_cart[(xband_game_addr(x, address) & x->game_cart_mask) >> 1];
+	}
+	if (!x->view_here && x->game_cart) {
+		// diag: game runs but ctl bit $10 SET -> SRAM served to the game
+		static unsigned n2; if (((++n2) & 0x3FFF) == 1)
+			fprintf(stderr, "[xband-fixed] game-time SRAM reads=%u (last @$%06X ctl=$%02X)\n", n2, address, x->control);
+	}
+	return ((uint16_t *)gen->save_storage)[(address & 0xFFFF) >> 1];
+}
+
+static uint8_t xband_fixed_read_b(uint32_t address, void *context)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+		return ((uint8_t *)x->game_cart)[(xband_game_addr(x, address) & x->game_cart_mask) ^ 1];
+	}
+	return ((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
+}
+
+static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+		return context; // window not decoded: write hits cart ROM — no-op
+	}
+	// Fold onto the low mirror: patch code is translated at $3C0xxx, and the
+	// JIT code-write bookkeeping must hit the same alias the translation used.
+	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
+	uint16_t *ss = (uint16_t *)gen->save_storage;
+	if (ss[(lo & 0xFFFF) >> 1] != value) {
+		ss[(lo & 0xFFFF) >> 1] = value;
+		if (xband_code_flagged(m68k, lo)) {
+			m68k_handle_code_write(lo, m68k);
+		}
+	}
+	return context;
+}
+
+static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
+{
+	m68k_context *m68k = context;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+		return context; // window not decoded: write hits cart ROM — no-op
+	}
+	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
+	uint8_t *ss = (uint8_t *)gen->save_storage;
+	if (ss[(lo & 0xFFFF) ^ 1] != value) {
+		ss[(lo & 0xFFFF) ^ 1] = value;
+		if (xband_code_flagged(m68k, lo)) {
+			m68k_handle_code_write(lo, m68k);
+		}
+	}
+	return context;
+}
+
 /* Resolve the 68k work RAM for the trap-zone dump in m68k_core.c (which
  * can't see genesis_context). */
 void *xband_zone_work_ram(m68k_context *context)
 {
 	genesis_context *gen = context ? context->system : NULL;
 	return gen ? gen->work_ram : NULL;
+}
+
+/* Diag: snapshot VRAM (64K) + CRAM (128 bytes) + VDP regs to a file.
+ * Called periodically from xband_sync_tick when XBAND_DUMP_VRAM is set —
+ * lets us grep corrupted tile bytes against game_cart/cart_space/
+ * save_storage to identify the read path that fed the VDP garbage. */
+void xband_dump_vram(const char *path)
+{
+	extern system_header *current_system;
+	genesis_context *gen = (genesis_context *)current_system;
+	if (!gen || !gen->vdp) {
+		return;
+	}
+	FILE *f = fopen(path, "wb");
+	if (!f) {
+		return;
+	}
+	fwrite(gen->vdp->vdpmem, 1, VRAM_SIZE, f);
+	fwrite(gen->vdp->cram, 2, CRAM_SIZE, f);
+	fwrite(gen->vdp->regs, 1, 24, f);
+	fclose(f);
 }
 
 /* Dump full FRED state to stderr. Called from m68k_out_of_bounds_execution
@@ -2619,11 +2776,25 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	// touches the mirror region during install). CONFIRMED by snapshot
 	// dump: save_storage holds real patch code at offset $8B8 when
 	// mapgame() flips ctl into kEnFixedInternal.
-	info.map[7].mask = 0xFFFF;
-	info.map[7].flags = MMAP_READ|MMAP_WRITE|MMAP_CODE;
+	// Function-path routing so the kEnFixedInternal gate can switch this
+	// window between SRAM (handlers/install, ctl bit $10 set or OS view)
+	// and the raw cart bus (plain game view — SSF2 banks window 7 graphics
+	// through here). PTR_IDX with a never-populated index (5) keeps every
+	// DATA access in xband_fixed_*; AUX buffer = the SRAM so JIT CODE decode
+	// (patch handlers at $3C0xxx) still reads patch bytes. mask widened to
+	// the full address (the cart passthrough needs it); the 4x mirroring is
+	// preserved inside the handlers / aux_mask.
+	info.map[7].mask = 0xFFFFFF;
+	info.map[7].aux_mask = 0xFFFF;
+	info.map[7].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL|MMAP_AUX_BUFF;
+	info.map[7].ptr_index = 5;
 	info.map[7].start = 0x3C0000;
 	info.map[7].end = 0x400000;
 	info.map[7].buffer = info.save_buffer;
+	info.map[7].read_16 = xband_fixed_read_w;
+	info.map[7].read_8 = xband_fixed_read_b;
+	info.map[7].write_16 = xband_fixed_write_w;
+	info.map[7].write_8 = xband_fixed_write_b;
 	// Chunk[8]: VDP-region patch-engine intercept ($C00000-$E00000).
 	// Inserted BEFORE the base_map's VDP chunk so patch_engine matches
 	// FIRST. Falls through to vdp_port_read for non-matching addresses.
