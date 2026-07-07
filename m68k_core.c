@@ -1243,43 +1243,35 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 	}
 }
 
+// Persistent ring of the most recent jump/rts/rte targets that required a
+// fresh translation (indirect/computed transfers). Dumped by the fatal
+// handler (xband_dump_jump_ring) — last_prefetch is stale under the JIT and
+// the wild target may be reached by fall-through (so a zone-gated one-shot
+// misses it). This captures the actual computed-transfer chain.
+#define XB_JRING 48
+static uint32_t xb_jring_addr[XB_JRING];
+static uint32_t xb_jring_d3[XB_JRING];
+static uint32_t xb_jring_a0[XB_JRING];
+static unsigned xb_jring_n;
+
+void xband_dump_jump_ring(void)
+{
+	unsigned cnt = xb_jring_n < XB_JRING ? xb_jring_n : XB_JRING;
+	fprintf(stderr, "  last %u indirect-jump targets (oldest first, addr d3 a0):\n", cnt);
+	for (unsigned k = 0; k < cnt; k++) {
+		unsigned idx = (xb_jring_n - cnt + k) % XB_JRING;
+		fprintf(stderr, "    $%06X  d3=%08X a0=%08X\n",
+			xb_jring_addr[idx], xb_jring_d3[idx], xb_jring_a0[idx]);
+	}
+}
+
 code_ptr get_native_address_trans(m68k_context * context, uint32_t address)
 {
-	// Wild-jump tracer: every jump/rts/rte to an as-yet-untranslated target
-	// funnels through here. Keep a ring of recent targets; when one lands in
-	// XBAND_TRAP_ZONE dump the chain + registers. This is the exact transfer
-	// into the death region (last_prefetch is stale under the JIT).
-	{
-		static uint32_t zlo = 1, zhi = 0;
-		static int zparsed, zfired;
-		static uint32_t ring[24];
-		static uint8_t ring_d3hi[24];
-		static unsigned rn;
-		if (!zparsed) {
-			zparsed = 1;
-			const char *e = getenv("XBAND_TRAP_ZONE");
-			unsigned lo, hi;
-			if (e && sscanf(e, "%x,%x", &lo, &hi) == 2) { zlo = lo; zhi = hi; }
-		}
-		ring[rn % 24] = address;
-		ring_d3hi[rn % 24] = (uint8_t)(context->dregs[3] >> 24);
-		rn++;
-		if (!zfired && address >= zlo && address < zhi) {
-			zfired = 1;
-			fprintf(stderr, "[xband-jump] target $%06X entered zone; last 24 untranslated targets:\n", address);
-			unsigned cnt = rn < 24 ? rn : 24;
-			for (unsigned k = 0; k < cnt; k++) {
-				unsigned idx = (rn - cnt + k) % 24;
-				fprintf(stderr, "   $%06X (d3hi=%02X)\n", ring[idx], ring_d3hi[idx]);
-			}
-			fprintf(stderr, "  Dn:");
-			for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->dregs[i]);
-			fprintf(stderr, "\n  An:");
-			for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->aregs[i]);
-			fprintf(stderr, "\n");
-			fflush(stderr);
-		}
-	}
+	unsigned slot = xb_jring_n % XB_JRING;
+	xb_jring_addr[slot] = address;
+	xb_jring_d3[slot] = context->dregs[3];
+	xb_jring_a0[slot] = context->aregs[0];
+	xb_jring_n++;
 	code_ptr ret = get_native_address(context->options, address);
 	if (!ret) {
 		translate_m68k_stream(address, context);

@@ -1928,6 +1928,10 @@ void xband_dump_state(uint32_t fault_addr)
 				x->push_ring[idx].vec, x->push_ring[idx].sr, x->push_ring[idx].pc,
 				x->push_ring[idx].a7, x->push_ring[idx].lpf);
 		}
+		// Indirect-jump/rts/rte target chain (JIT translation misses) — the
+		// actual computed transfer into the wild region.
+		extern void xband_dump_jump_ring(void);
+		xband_dump_jump_ring();
 	}
 	fprintf(stderr, "  control = %s\n", ctl);
 	fprintf(stderr, "  kill    = $%02X (HereAssert=%d DecExcept=%d Force=%d)\n",
