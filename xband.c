@@ -316,6 +316,26 @@ static void xband_recompute_mempointers(genesis_context *gen)
 		gen->m68k->mem_pointers[2] = x->cart_space + 0x100000;
 		gen->m68k->mem_pointers[3] = x->cart_space;
 	}
+	// Z80 sound path: the Z80's flat "68k ROM" base (z80->mem_pointers[2],
+	// used by the $A06000 bank write to form the $8000-$FFFF window) is set
+	// once at init to main_rom = the XBAND BOOT ROM (cart_space). But the
+	// game's Z80 sound driver + data live in the GAME cart. In game-time the
+	// Z80 must see game_cart, or it reads XBAND firmware as sound code and
+	// wanders into the prohibited $7F2C VDP window ("machine freeze"). Point
+	// it at game_cart during game-time, cart_space otherwise, and re-derive
+	// the active bank window + flush the Z80 JIT so no stale-base code runs.
+	// (SSF banking of the sound window is not applied here — SSF2's sound is
+	// in the flat low ROM; revisit if a game banks its sound data.)
+	if (gen->z80) {
+		void *want = (game_time ? (void *)x->game_cart : (void *)x->cart_space);
+		if (gen->z80->mem_pointers[2] != want) {
+			gen->z80->mem_pointers[2] = want;
+			if (gen->z80_bank_reg < 0x80) {
+				gen->z80->mem_pointers[1] = (gen->z80_bank_reg << 15) + (char *)want;
+			}
+			z80_invalidate_code_range(gen->z80, 0x8000, 0xFFFF);
+		}
+	}
 }
 
 static xband *get_xband(genesis_context *gen)

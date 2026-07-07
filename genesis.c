@@ -253,6 +253,24 @@ uint16_t read_dma_value(uint32_t address)
 	}
 	
 	//addresses here are word addresses (i.e. bit 0 corresponds to A1), so no need to do multiply by 2
+	// XBAND diag: track VDP-DMA source byte-address range, and flag reads that
+	// land in the FRED-register / patch-window overlay ($3BC000-$400000) —
+	// SSF2 maps window 7 ($380000-$3FFFFF) to a high graphics bank, so a DMA
+	// from there collides with the XBAND overlay and reads regs/patch instead
+	// of tile data (the checkerboard corruption).
+	if (getenv("XBAND_DMA_TRACE")) {
+		uint32_t ba = address * 2;
+		static uint32_t lo=0xFFFFFFFF, hi=0, overlay_hits=0, calls=0;
+		calls++;
+		if (ba < lo) lo = ba;
+		if (ba > hi) hi = ba;
+		if (ba >= 0x3BC000 && ba < 0x400000) overlay_hits++;
+		if ((calls & 0x3FFF) == 0) {
+			fprintf(stderr, "[xband-dma] src range $%06X..$%06X overlay($3BC000-$400000)_hits=%u calls=%u\n",
+				lo, hi, overlay_hits, calls);
+			fflush(stderr);
+		}
+	}
 	return read_word(address * 2, (void **)genesis->m68k->mem_pointers, &genesis->m68k->options->gen, genesis->m68k);
 }
 
@@ -793,6 +811,20 @@ static uint8_t z80_vdp_port_read(uint32_t vdp_port, void * vcontext)
 {
 	z80_context * context = vcontext;
 	if (vdp_port & 0xE0) {
+		genesis_context *g = context->system;
+		fprintf(stderr, "[xband-z80] freeze read $%X  Z80-PC=$%04X bank_reg=$%X (68k win $%X) mp1=%p mp2=%p cart=%p lock_on=%p\n",
+			0x7F00 | vdp_port, context->pc, g->z80_bank_reg, g->z80_bank_reg << 15,
+			(void*)context->mem_pointers[1], (void*)context->mem_pointers[2],
+			(void*)g->cart, (void*)g->lock_on);
+		// Dump the Z80 sound driver (zram) around the PC + from $0 so we can
+		// tell a corrupt-load (garbage bytes) from a correct-but-confused
+		// driver. Compare against plain SSF2 (XBAND_DUMP_ZRAM).
+		fprintf(stderr, "[xband-z80] zram $00..$40:");
+		for (int i = 0; i < 0x40; i++) fprintf(stderr, "%s%02X", (i&15)?" ":"\n  ", g->zram[i]);
+		fprintf(stderr, "\n[xband-z80] zram $A0..$C0:");
+		for (int i = 0xA0; i < 0xC0; i++) fprintf(stderr, " %02X", g->zram[i]);
+		fprintf(stderr, "\n");
+		fflush(stderr);
 		fatal_error("machine freeze due to read from Z80 address %X\n", 0x7F00 | vdp_port);
 	}
 	genesis_context * gen = context->system;
