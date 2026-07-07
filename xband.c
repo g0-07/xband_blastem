@@ -335,7 +335,15 @@ static inline uint32_t xband_game_addr(xband *x, uint32_t address)
 	if (!x->ssf2_banking || (address & 0x3FFFFF) < 0x80000) {
 		return address;
 	}
-	return ((uint32_t)x->ssf2_banks[(address >> 19) & 7] << 19) | (address & 0x7FFFF);
+	// Sega/SSF2 mapper: each 512 KB window ($80000-aligned) is backed by
+	// cart + bank_reg * 0x40000 (256 KB granularity — banks overlap), NOT
+	// bank * 0x80000. Matches BlastEm's stock sega_mapper.c
+	// (write_bank_reg_w: `cart + 0x40000*value`), which renders SSF2 cleanly.
+	// The old `bank << 19` doubled every banked address → wrong ROM region →
+	// full-screen tile garbage. Use `+` not `|`: the 512 KB window offset
+	// (bit 18 set for the upper half) must carry into the 256 KB-granular
+	// bank base.
+	return (uint32_t)x->ssf2_banks[(address >> 19) & 7] * 0x40000 + (address & 0x7FFFF);
 }
 
 // FRED safe-ROM window: kEnSafeRom (ctl bit $02) overlays the
@@ -437,6 +445,14 @@ static void update_control(genesis_context *gen, uint8_t value)
 		uint8_t *sr = (uint8_t *)x->safe_ram;
 		uint8_t *so = (uint8_t *)x->safe_rom;
 		uint8_t *cs = (uint8_t *)x->cart_space;
+		// XBAND diag: dump the installed patch code region (save_storage,
+		// executes at $3C0000) to a file so it can be disassembled and the
+		// $3C15xx fault site mapped to a myentry/handler routine in ssf2.a.
+		if (getenv("XBAND_DUMP_PATCH")) {
+			FILE *pf = fopen(getenv("XBAND_DUMP_PATCH"), "wb");
+			if (pf) { fwrite(ss, 1, 0x8000, pf); fclose(pf);
+				fprintf(stderr, "[xband-snap] dumped save_storage[0..0x8000] to %s\n", getenv("XBAND_DUMP_PATCH")); }
+		}
 		fprintf(stderr, "[xband-snap] save_storage @$0000: %02X %02X %02X %02X %02X %02X %02X %02X\n",
 		        ss[0], ss[1], ss[2], ss[3], ss[4], ss[5], ss[6], ss[7]);
 		// Full 68k exception vector table at $0..$80 (32 longs). Bus
