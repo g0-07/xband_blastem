@@ -1245,6 +1245,41 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 
 code_ptr get_native_address_trans(m68k_context * context, uint32_t address)
 {
+	// Wild-jump tracer: every jump/rts/rte to an as-yet-untranslated target
+	// funnels through here. Keep a ring of recent targets; when one lands in
+	// XBAND_TRAP_ZONE dump the chain + registers. This is the exact transfer
+	// into the death region (last_prefetch is stale under the JIT).
+	{
+		static uint32_t zlo = 1, zhi = 0;
+		static int zparsed, zfired;
+		static uint32_t ring[24];
+		static uint8_t ring_d3hi[24];
+		static unsigned rn;
+		if (!zparsed) {
+			zparsed = 1;
+			const char *e = getenv("XBAND_TRAP_ZONE");
+			unsigned lo, hi;
+			if (e && sscanf(e, "%x,%x", &lo, &hi) == 2) { zlo = lo; zhi = hi; }
+		}
+		ring[rn % 24] = address;
+		ring_d3hi[rn % 24] = (uint8_t)(context->dregs[3] >> 24);
+		rn++;
+		if (!zfired && address >= zlo && address < zhi) {
+			zfired = 1;
+			fprintf(stderr, "[xband-jump] target $%06X entered zone; last 24 untranslated targets:\n", address);
+			unsigned cnt = rn < 24 ? rn : 24;
+			for (unsigned k = 0; k < cnt; k++) {
+				unsigned idx = (rn - cnt + k) % 24;
+				fprintf(stderr, "   $%06X (d3hi=%02X)\n", ring[idx], ring_d3hi[idx]);
+			}
+			fprintf(stderr, "  Dn:");
+			for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->dregs[i]);
+			fprintf(stderr, "\n  An:");
+			for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", context->aregs[i]);
+			fprintf(stderr, "\n");
+			fflush(stderr);
+		}
+	}
 	code_ptr ret = get_native_address(context->options, address);
 	if (!ret) {
 		translate_m68k_stream(address, context);
