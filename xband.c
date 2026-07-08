@@ -961,11 +961,19 @@ static void xband_trace_dtab_write(xband *x, m68k_context *m68k,
 {
 	uint32_t a = address & 0xFFFFFF;
 	uint32_t lo = a & 0xFFFF;
-	if (!((a < 0x100 && a >= 0xC0) || (lo >= 0x1C00 && lo < 0x1E00))) {
+	// This run's game dispatch table sits at SRAM $021C (both peers,
+	// deterministic heap); selector 29 (kOSGTSessionEstablishSynch) is the
+	// 8-byte entry at $0304. Watch exactly that slot plus the zero-page
+	// game vectors — the boot heap fill ($DEAD/$FACE) already floods the
+	// wider region past the log limit.
+	if (!((a < 0x100 && a >= 0xC0) || (lo >= 0x0304 && lo < 0x030C))) {
 		return;
 	}
 	if (a >= 0xC8 && a < 0xCC) {
 		return; // gTicks — written every frame, pure spam
+	}
+	if (a >= 0xD4 && a < 0xD8) {
+		return; // gGameGlobalsStack pointer — every dispatcher call, spam
 	}
 	static unsigned n; n++;
 	if (n <= 48 || (n & 0x1FF) == 0) {
