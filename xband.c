@@ -1314,14 +1314,14 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		// that variant took down MK2's 2-instance GameTalk (vec#38 storms in
 		// the crash ring); MK2's game-time TRAP gates run fine without it.
 		if (!m68k->int_ack) {
-			x->irq_push_consumed = 0; // episode over — re-arm the IRQ push
+			x->irq_push_level = 0; // episode over — re-arm the IRQ push
 		}
 		uint8_t vec_push = 0;
 		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF] && !(address & 2)) {
 			if (address >= 0x08 && address < 0x30 && !x->here_latch) {
 				vec_push = 1;
 			} else if (x->ssf2_banking &&
-			           m68k->int_ack && !x->irq_push_consumed &&
+			           m68k->int_ack && x->irq_push_level != (uint8_t)m68k->int_ack &&
 			           address == 0x60u + 4u * (uint32_t)(m68k->int_ack & 7u)) {
 				// First $78-region read of this ack episode = the actual
 				// vector fetch. Later reads (GET78 in the handler prologue,
@@ -1336,7 +1336,7 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 				// carts get the push — MK2 keeps its long-validated no-push
 				// behavior.
 				vec_push = 1;
-				x->irq_push_consumed = 1;
+				x->irq_push_level = (uint8_t)m68k->int_ack;
 			}
 		}
 		if (vec_push) {
@@ -1956,13 +1956,20 @@ static uint16_t xband_reg_read_w(uint32_t address, void *context)
  *
  * OS view (view_here=1) always sees the SRAM — the OS runs with its own
  * mapping and the install path writes patch code here.
+ *
+ * here_latch=1 ALSO forces the SRAM view regardless of ctl: the IRQ-entry
+ * push asserts HERE ("cannot see cart"), and handlers that enter at
+ * ctl=$06 — SSF2's my70 HBlank copy has no comein/ctl write at all — read
+ * their pc-relative dispatch tables ($3C1D38+d0) counting on exactly that.
+ * Gating on ctl alone fed my70 CART bytes as table offsets -> wild jsr to
+ * $201794 the moment GAME START armed HInt.
  */
 static uint16_t xband_fixed_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
 		// diag: count game-view cart-passthrough reads (gate ctl bit clear)
 		static unsigned n1; if (((++n1) & 0x3FFF) == 1)
 			fprintf(stderr, "[xband-fixed] cart-passthrough reads=%u (last @$%06X ctl=$%02X)\n", n1, address, x->control);
@@ -1981,7 +1988,7 @@ static uint8_t xband_fixed_read_b(uint32_t address, void *context)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
 		return ((uint8_t *)x->game_cart)[(xband_game_addr(x, address) & x->game_cart_mask) ^ 1];
 	}
 	return ((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
@@ -1992,7 +1999,7 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	// Fold onto the low mirror: patch code is translated at $3C0xxx, and the
@@ -2013,7 +2020,7 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);

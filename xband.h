@@ -121,8 +121,12 @@ typedef struct {
 	// JIT's vector read until the next sync, so an early GET78 (`move.l
 	// $78.w,a0` — MK2's GameTalk handlers rotate vectors right in the VBL
 	// prologue) would match the autovector guard again and double-push.
-	// Set on the push, cleared whenever the hook sees int_ack == 0.
-	uint8_t irq_push_consumed;
+	// Holds the int_ack LEVEL of the push (0 = armed): a NEW level (VBL
+	// entry int_ack=6 followed by an HBlank entry int_ack=4 with no sync
+	// in between — SSF2 arms HInt storms, and its my70 HBlank copy relies
+	// on the entry push for its `jmp magicAddr` unwind) must push again;
+	// the same level within one episode must not. Cleared on int_ack==0.
+	uint8_t irq_push_level;
 } xband;
 
 uint8_t xband_detect(uint8_t *rom, uint32_t rom_size);
