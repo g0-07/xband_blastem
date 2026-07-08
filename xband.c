@@ -951,6 +951,32 @@ static int xband_code_flagged(m68k_context *m68k, uint32_t address)
 		>> ((final_off >> opts->ram_flags_shift) & 7)) & 1;
 }
 
+// Diag (ring-restart $EC crash): trace writes touching the GameDispatcher
+// state — zero-page game vectors $C0-$FF (esp. gGameDispatchTable $D8) and
+// the dispatch-table region SRAM $1C00-$1E00. `sink`: 1=save_storage,
+// 0=dropped (latch-gated). A dropped table write during the post-ring
+// GameTalk install would leave the table as garbage -> dispatcher jsr wild.
+static void xband_trace_dtab_write(xband *x, m68k_context *m68k,
+                                   uint32_t address, uint32_t value, int sink)
+{
+	uint32_t a = address & 0xFFFFFF;
+	uint32_t lo = a & 0xFFFF;
+	if (!((a < 0x100 && a >= 0xC0) || (lo >= 0x1C00 && lo < 0x1E00))) {
+		return;
+	}
+	if (a >= 0xC8 && a < 0xCC) {
+		return; // gTicks — written every frame, pure spam
+	}
+	static unsigned n; n++;
+	if (n <= 48 || (n & 0x1FF) == 0) {
+		fprintf(stderr, "[xband-dtab] %s @$%06X <- $%X (latch=%d ctl=$%02X view=%d lpf=$%06X)\n",
+			sink ? "write" : "DROPPED", a, value,
+			x->here_latch, x->control, x->view_here,
+			m68k->last_prefetch_address);
+		fflush(stderr);
+	}
+}
+
 static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 {
 	m68k_context *m68k = context;
@@ -1008,6 +1034,7 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 			uint8_t *slot = &((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
 			uint8_t old = *slot;
 			*slot = value;
+			xband_trace_dtab_write(x, m68k, address, value, 1);
 			if (old != value && xband_code_flagged(m68k, address)) {
 				static int collision_logged;
 				if (collision_logged < 24) {
@@ -1027,6 +1054,7 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 		// not writable (no SRAM mapper at this addr) are bus-dropped. The
 		// "Unhandled" spam is noise — kHereAssert path or post-XBAND-OS
 		// writes to game-cart-ROM addresses are normal.
+		xband_trace_dtab_write(x, m68k, address, value, 0);
 	}
 	return context;
 }
@@ -1056,6 +1084,7 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 			uint8_t oldlo = *lo, oldhi = *hi;
 			*lo = value;
 			*hi = value >> 8;
+			xband_trace_dtab_write(x, m68k, address, value, 1);
 			if ((oldlo != (uint8_t)value || oldhi != (uint8_t)(value >> 8))
 			    && xband_code_flagged(m68k, address)) {
 				static int collision_logged;
@@ -1070,6 +1099,7 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 		return context;
 	}
 	// Silently drop (see byte variant for rationale).
+	xband_trace_dtab_write(x, m68k, address, value, 0);
 	return context;
 }
 
@@ -2246,12 +2276,14 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	if (!x->view_here && x->game_cart &&
 	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
 	     !xband_fixed_in_ram_window(x, address))) {
+		xband_trace_dtab_write(x, m68k, 0x3C0000 | (address & 0xFFFF), value, 0);
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	// Fold onto the low mirror: patch code is translated at $3C0xxx, and the
 	// JIT code-write bookkeeping must hit the same alias the translation used.
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
 	uint16_t *ss = (uint16_t *)gen->save_storage;
+	xband_trace_dtab_write(x, m68k, lo, value, 1);
 	if (ss[(lo & 0xFFFF) >> 1] != value) {
 		ss[(lo & 0xFFFF) >> 1] = value;
 		if (xband_code_flagged(m68k, lo)) {
@@ -2269,10 +2301,12 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 	if (!x->view_here && x->game_cart &&
 	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
 	     !xband_fixed_in_ram_window(x, address))) {
+		xband_trace_dtab_write(x, m68k, 0x3C0000 | (address & 0xFFFF), value, 0);
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
 	uint8_t *ss = (uint8_t *)gen->save_storage;
+	xband_trace_dtab_write(x, m68k, lo, value, 1);
 	if (ss[(lo & 0xFFFF) ^ 1] != value) {
 		ss[(lo & 0xFFFF) ^ 1] = value;
 		if (xband_code_flagged(m68k, lo)) {
@@ -2415,6 +2449,31 @@ void xband_dump_state(uint32_t fault_addr)
 	fprintf(stderr, "  saw_xband_os = %d  game_cart = %p\n", x->saw_xband_os, (void*)x->game_cart);
 	fprintf(stderr, "  kSafeRamBase = $%04X   kSafeRamBnd = $%04X\n", sram_base, sram_bnd);
 	fprintf(stderr, "  kSafeRomBase = $%02X     kSafeRomBnd = $%02X\n", srom_base, srom_bnd);
+	// GameDispatcher context (ROM $5C28 crash path): zero-page game vectors
+	// $C0..$FF live in save_storage; gGameDispatchTable ($D8) points at the
+	// selector table {addr.l (bit31=RAM), globals.l} x N in SRAM. A garbage
+	// entry ($AAAAADAD) here is the ring-restart $EC-crash signature.
+	if (gen && gen->save_storage) {
+		uint16_t *ss = (uint16_t *)gen->save_storage;
+		fprintf(stderr, "  zero-page game vectors (save_storage $C0..$FF):\n   ");
+		for (uint32_t a = 0xC0; a < 0x100; a += 4) {
+			fprintf(stderr, " %02X:%04X%04X", a, ss[a >> 1], ss[(a + 2) >> 1]);
+			if (a == 0xDC) fprintf(stderr, "\n   ");
+		}
+		fprintf(stderr, "\n");
+		uint32_t dtab = ((uint32_t)ss[0xD8 >> 1] << 16) | ss[0xDA >> 1];
+		if ((dtab & 0xFFFF0000) == 0 && dtab < 0xFF00) {
+			fprintf(stderr, "  dispatch table @SRAM $%04X (first 12 selectors):\n", dtab);
+			for (int sel = 0; sel < 12; sel++) {
+				uint32_t off = (dtab + sel * 8) & 0xFFFF;
+				uint32_t a1 = ((uint32_t)ss[off >> 1] << 16) | ss[(off + 2) >> 1];
+				uint32_t g1 = ((uint32_t)ss[(off + 4) >> 1] << 16) | ss[(off + 6) >> 1];
+				fprintf(stderr, "    sel %2d: addr=$%08X globals=$%08X%s\n",
+					sel, a1, g1,
+					(a1 & 0x00FF0000) == 0x00AA0000 || (a1 >> 24) == 0xAA ? "  <-- GARBAGE?" : "");
+			}
+		}
+	}
 	fprintf(stderr, "  kRange L/M/H = $%02X/$%02X/$%02X (= $%06X)\n",
 	        x->regs[0x40], x->regs[0x41], x->regs[0x42], range_lo);
 	fprintf(stderr, "  kTrB  L/M/H  = $%02X/$%02X/$%02X (= $%06X)\n",
