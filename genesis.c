@@ -244,6 +244,16 @@ static void deserialize(system_header *sys, uint8_t *data, size_t size)
 	gen->m68k->resume_pc = get_native_address_trans(gen->m68k, gen->m68k->last_prefetch_address);
 }
 
+// XBAND: VDP-DMA source reads are bus-exclusive on real hardware — the 68k
+// is stalled, no IRQ handler can run mid-transfer, so the FRED sees the
+// latch/ctl state of the context that STARTED the DMA (the game). BlastEm
+// replays the reads later inside vdp_run, interleaved with CPU/IRQ handler
+// execution — an SSF2 my70 HBlank push (HERE latch = 1) in that window made
+// xband_fixed_* serve SRAM for the game's window-7 graphics DMA (garbage
+// tile stripes). This flag tells the XBAND read paths "this is a DMA read:
+// apply the plain game view" (OS view still honored).
+uint8_t xband_dma_read_active;
+
 uint16_t read_dma_value(uint32_t address)
 {
 	genesis_context *genesis = (genesis_context *)current_system;
@@ -252,6 +262,7 @@ uint16_t read_dma_value(uint32_t address)
 		return 0;
 	}
 	
+	xband_dma_read_active = 1;
 	//addresses here are word addresses (i.e. bit 0 corresponds to A1), so no need to do multiply by 2
 	// XBAND diag: track VDP-DMA source byte-address range, and flag reads that
 	// land in the FRED-register / patch-window overlay ($3BC000-$400000) —
@@ -279,7 +290,9 @@ uint16_t read_dma_value(uint32_t address)
 			fflush(stderr);
 		}
 	}
-	return read_word(address * 2, (void **)genesis->m68k->mem_pointers, &genesis->m68k->options->gen, genesis->m68k);
+	uint16_t v = read_word(address * 2, (void **)genesis->m68k->mem_pointers, &genesis->m68k->options->gen, genesis->m68k);
+	xband_dma_read_active = 0;
+	return v;
 }
 
 static uint16_t get_open_bus_value(system_header *system)

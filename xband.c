@@ -1337,6 +1337,25 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 				// behavior.
 				vec_push = 1;
 				x->irq_push_level = (uint8_t)m68k->int_ack;
+				// Diag: sample the game's screen-phase var $A614 at each
+				// IRQ entry — my70 dispatches jsr tbl(pc,d0) on it; the
+				// deterministic garbage $336D there is the corruption we
+				// are hunting. Logs the frame it flips.
+				if (gen->work_ram) {
+					static uint16_t last_a614 = 0xFFFF;
+					uint8_t *wr = (uint8_t *)gen->work_ram;
+					uint16_t a614 = (uint16_t)((wr[0xA614 ^ 1] << 8) | wr[0xA615 ^ 1]);
+					if (a614 != last_a614) {
+						static int n = 0;
+						if (n < 60) {
+							n++;
+							fprintf(stderr, "[xband-a614] $%04X -> $%04X (irq level %u, lpf=$%06X)\n",
+								last_a614, a614, (unsigned)(m68k->int_ack & 7), m68k->last_prefetch_address);
+							fflush(stderr);
+						}
+						last_a614 = a614;
+					}
+				}
 			}
 		}
 		if (vec_push) {
@@ -1543,6 +1562,31 @@ extern uint16_t vdp_port_read(uint32_t vdp_port, m68k_context *context);
 extern uint8_t  vdp_port_read_b(uint32_t vdp_port, m68k_context *context);
 extern m68k_context *vdp_port_write(uint32_t vdp_port, m68k_context *context, uint16_t value);
 extern m68k_context *vdp_port_write_b(uint32_t vdp_port, m68k_context *context, uint8_t value);
+
+// Diag (XBAND_VDP_REG_TRACE): log writes to the plane-base/scroll VDP
+// registers with the writing PC — SSF2's battle renders plane A from $E000
+// (boot-init value reg2=$38) even though its maps live at $C000, i.e. the
+// game's own $823x setup write never lands (or is overridden). This names
+// the writer/moment.
+static void *xband_write_vdp_w(uint32_t address, void *context, uint16_t value)
+{
+	static int vt = -1;
+	if (vt < 0) vt = getenv("XBAND_VDP_REG_TRACE") ? 1 : 0;
+	if (vt && !(address & 2) && (value & 0xE000) == 0x8000) {
+		uint8_t reg = (value >> 8) & 0x1F;
+		if (reg == 2 || reg == 3 || reg == 4 || reg == 13) {
+			static int n = 0;
+			if (n < 60) {
+				n++;
+				m68k_context *m68k = context;
+				fprintf(stderr, "[xband-vdpreg] r%u <- $%02X (pc=$%06X)\n",
+					reg, value & 0xFF, m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+		}
+	}
+	return vdp_port_write(address, context, value);
+}
 
 static uint16_t xband_read_vdp_w(uint32_t address, void *context)
 {
@@ -1964,12 +2008,15 @@ static uint16_t xband_reg_read_w(uint32_t address, void *context)
  * Gating on ctl alone fed my70 CART bytes as table offsets -> wild jsr to
  * $201794 the moment GAME START armed HInt.
  */
+extern uint8_t xband_dma_read_active; // genesis.c: inside a VDP-DMA source read
+
 static uint16_t xband_fixed_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && x->game_cart &&
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
 		// diag: count game-view cart-passthrough reads (gate ctl bit clear)
 		static unsigned n1; if (((++n1) & 0x3FFF) == 1)
 			fprintf(stderr, "[xband-fixed] cart-passthrough reads=%u (last @$%06X ctl=$%02X)\n", n1, address, x->control);
@@ -1988,7 +2035,8 @@ static uint8_t xband_fixed_read_b(uint32_t address, void *context)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && x->game_cart &&
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
 		return ((uint8_t *)x->game_cart)[(xband_game_addr(x, address) & x->game_cart_mask) ^ 1];
 	}
 	return ((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
@@ -1999,7 +2047,8 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && x->game_cart &&
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	// Fold onto the low mirror: patch code is translated at $3C0xxx, and the
@@ -2020,7 +2069,8 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && !x->here_latch && x->game_cart && !(x->control & 0x10)) {
+	if (!x->view_here && x->game_cart &&
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
@@ -2818,7 +2868,7 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.map[8].end = 0xE00000;
 	info.map[8].read_16 = xband_read_vdp_w;
 	info.map[8].read_8 = xband_read_vdp_b;
-	info.map[8].write_16 = (write_16_fun)vdp_port_write;
+	info.map[8].write_16 = (write_16_fun)xband_write_vdp_w;
 	info.map[8].write_8 = (write_8_fun)vdp_port_write_b;
 	// Chunk[9]: zero page + FRED soft registers ($0..$1FF), pure function
 	// path — every data access runs through xband_read_w/xband_write_w
