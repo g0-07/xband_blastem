@@ -310,7 +310,17 @@ static void xband_recompute_mempointers(genesis_context *gen)
 		// flat game_cart pointers would bypass the overlay.
 		uint32_t srb = (uint32_t)x->regs[0x74] << 14;
 		int nonstd_srom = (x->control & 0x02) && x->regs[0x74] && srb < 0x300000;
-		if (x->ssf2_banking || nonstd_srom) {
+		// SafeRam window relocated into chunk[2]/chunk[3] ($210000-$300000)
+		// rather than the $3C0000 fixed chunk. NBA Jam AND NHL 95 do this
+		// ($290000). NHL 95 keeps safe-ROM at $300000 (so nonstd_srom is
+		// false), yet still needs the function path here — else its patch
+		// code at $290000 reads flat game_cart garbage -> corrupt SP ->
+		// VDP-region write freeze. So force the overlay path whenever the
+		// SafeRam window is relocated, not just for banking/nonstd-srom.
+		uint32_t srab = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
+		uint32_t sreb = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+		int have_saferam = srab >= 0x210000 && srab < 0x300000 && sreb > srab;
+		if (x->ssf2_banking || nonstd_srom || have_saferam) {
 			// Banked cart and/or overlaid window: only window 0 ($0-$7FFFF)
 			// is a stable flat mapping — chunk[0] ($200-$10000) lies inside
 			// it. Everything above goes through the xband_read_* function
@@ -320,15 +330,12 @@ static void xband_recompute_mempointers(genesis_context *gen)
 			gen->m68k->mem_pointers[2] = NULL;
 			gen->m68k->mem_pointers[3] = NULL;
 			// chunk[3] JIT decode shadow when the SafeRam window is relocated
-			// into it (NBA Jam: $290000). mem_pointers[3] stays NULL so runtime
-			// reads/writes use the function path (live save_storage); the AUX
-			// buffer only feeds instruction DECODE. Composite = game_cart base
-			// + XBAND ROM over the safe-ROM window + save_storage over the
-			// SafeRam window. Rebuilt when the windows move or patch code is
-			// (re)written (fixed_code_dirty).
-			uint32_t srab = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
-			uint32_t sreb = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
-			int have_saferam = srab >= 0x210000 && srab < 0x300000 && sreb > srab;
+			// into it (NBA Jam/NHL 95: $290000). mem_pointers[3] stays NULL so
+			// runtime reads/writes use the function path (live save_storage);
+			// the AUX buffer only feeds instruction DECODE. Composite =
+			// game_cart base + XBAND ROM over the safe-ROM window +
+			// save_storage over the SafeRam window. Rebuilt when the windows
+			// move or patch code is (re)written (midcart_dirty).
 			if (have_saferam && gen->m68k->options) {
 				memmap_chunk *mm3 = (memmap_chunk *)gen->m68k->options->gen.memmap;
 				if (!x->midcart_decode) {
