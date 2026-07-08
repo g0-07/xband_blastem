@@ -128,9 +128,15 @@ void * alloc_code(size_t *size)
 	}
 
 	if (jit_arena_cur && jit_arena_cur + *size > jit_arena_end) {
-		fprintf(stderr,
-			"[jit-arena] EXHAUSTED (used=%zu MB) — fallback may break 32-bit jmp\n",
-			(size_t)(jit_arena_cur - jit_arena_base) / (1024*1024));
+		static int dumped;
+		if (!dumped) {
+			dumped = 1;
+			fprintf(stderr,
+				"[jit-arena] EXHAUSTED (used=%zu MB) — fallback may break 32-bit jmp\n",
+				(size_t)(jit_arena_cur - jit_arena_base) / (1024*1024));
+			extern void m68k_dump_inval_callers(void);
+			m68k_dump_inval_callers();
+		}
 	}
 
 	// Fallback if reservation/commit failed or arena exhausted.

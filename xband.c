@@ -488,10 +488,20 @@ static void update_control(genesis_context *gen, uint8_t value)
 	// mapgame writes ctl=$16 from a LOW pc and keeps executing there
 	// until its `jmp magicAddr.w`; flipping here killed its own
 	// instruction stream ("machine freeze" / black-screen regressions).
-	if ((value & 0x10) && !(old & 0x10)) {
+	if ((value & 0x10) && !(old & 0x10) && x->fixed_code_dirty) {
 		// Safe-RAM alias may have been populated since the JIT cached
 		// zero-filled translations there during boot — flush it.
+		// GATED on fixed_code_dirty: the patch's comein/goaway toggle this
+		// bit $06<->$16 on EVERY game-time VBL/handler entry (~5/frame). An
+		// unconditional 256 KB flush per toggle re-stubbed the whole patch
+		// handler region every frame -> ~2 GB of retranslation churn ->
+		// jit-arena EXHAUSTED during the SSF2 key-config countdown (crash).
+		// Only flush when real CODE was actually written into the window
+		// since the last flush (install / ring re-install); steady-state
+		// toggles don't change the bytes. Code writes elsewhere already go
+		// through m68k_handle_code_write incrementally.
 		m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
+		x->fixed_code_dirty = 0;
 	}
 	// Snapshot dump on first kEnFixedInternal transition — kept for
 	// regression diagnostics; tiny overhead since it fires once.
@@ -2264,6 +2274,7 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 		ss[(lo & 0xFFFF) >> 1] = value;
 		if (xband_code_flagged(m68k, lo)) {
 			m68k_handle_code_write(lo, m68k);
+			x->fixed_code_dirty = 1; // real code changed -> arm the bulk flush
 		}
 	}
 	return context;
@@ -2285,6 +2296,7 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 		ss[(lo & 0xFFFF) ^ 1] = value;
 		if (xband_code_flagged(m68k, lo)) {
 			m68k_handle_code_write(lo, m68k);
+			x->fixed_code_dirty = 1; // real code changed -> arm the bulk flush
 		}
 	}
 	return context;
@@ -2876,6 +2888,7 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	x->here_latch = 1;  // DEFAULT pin: FRED active at power-on (boot ROM mapped)
 	x->here_depth = 1;  // one HERE level armed (latch = depth > 0)
 	x->view_here = 1;   // memory view boots on the FRED map too
+	x->fixed_code_dirty = 1; // guarantee the first kEnFixedInternal bulk flush
 	// safe-RAM and safe-ROM both backed by separate buffers for now. We
 	// haven't pinned down the right FRED alias yet — empirically
 	// save_storage doesn't have the patch code at offset $8B8 (mapgame's

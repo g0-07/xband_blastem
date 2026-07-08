@@ -2537,10 +2537,42 @@ m68k_context * m68k_handle_code_write(uint32_t address, m68k_context * context)
 	return context;
 }
 
+// Diag: bucket invalidation calls by caller return address so the
+// EXHAUSTED dump can name the churn source. Small fixed table, first-seen.
+#define INV_CALLERS 24
+static void *inv_caller_addr[INV_CALLERS];
+static uint64_t inv_caller_cnt[INV_CALLERS];
+static uint64_t inv_caller_range[INV_CALLERS]; // sum of (end-start), churn weight
+void m68k_dump_inval_callers(void)
+{
+	fprintf(stderr, "[jit-inval] top invalidation callers (addr: count, total-range-bytes):\n");
+	for (int i = 0; i < INV_CALLERS; i++) {
+		if (inv_caller_addr[i]) {
+			fprintf(stderr, "  ret=%p  calls=%llu  range=%lluKB\n",
+				inv_caller_addr[i],
+				(unsigned long long)inv_caller_cnt[i],
+				(unsigned long long)(inv_caller_range[i] / 1024));
+		}
+	}
+	fflush(stderr);
+}
+
 void m68k_invalidate_code_range(m68k_context *context, uint32_t start, uint32_t end)
 {
 	extern uint64_t m68k_stat_invalidations;
 	m68k_stat_invalidations++;
+	{
+		void *ret = __builtin_return_address(0);
+		int i;
+		for (i = 0; i < INV_CALLERS; i++) {
+			if (inv_caller_addr[i] == ret) break;
+			if (!inv_caller_addr[i]) { inv_caller_addr[i] = ret; break; }
+		}
+		if (i < INV_CALLERS) {
+			inv_caller_cnt[i]++;
+			inv_caller_range[i] += (end > start) ? (end - start) : 0;
+		}
+	}
 	m68k_options *opts = context->options;
 	native_map_slot *native_code_map = opts->gen.native_code_map;
 	memmap_chunk const *mem_chunk = find_map_chunk(start, &opts->gen, 0, NULL);

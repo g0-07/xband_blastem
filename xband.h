@@ -12,6 +12,7 @@ typedef struct {
 	uint8_t kill;
 	uint8_t control;
 	uint8_t saw_xband_os;            // set after first kRomHi=1 write — gates CheckCart pass-through
+	uint8_t fixed_code_dirty;        // real code written into $3C0000 window since last kEnFixedInternal bulk flush
 	// Pending ("soft") kill/control registers. Writes to the RAM-side alias
 	// $180-$183 (kKillHereSoft/kCtlRegSoft) land here and are committed to
 	// the live kill/control registers on the next zero-page access — that's
