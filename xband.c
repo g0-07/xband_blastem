@@ -1067,6 +1067,16 @@ static void xband_trace_dtab_write(xband *x, m68k_context *m68k,
 	if (!en) return;
 	uint32_t a = address & 0xFFFFFF;
 	uint32_t lo = a & 0xFFFF;
+	// EA-shell controller-vector debug: zero-page GT vectors $E0/$E4/$E8
+	// (gGTReadController/SendController/ReadModem). NHL 95 / Madden crash
+	// because $E4 resolves beyond cart space; trace every write to see how
+	// it evolves (base value + which offset gets added, and by whom).
+	if (lo >= 0xE0 && lo <= 0xEB) {
+		fprintf(stderr, "[xband-gtvec] @$%02X <- $%X (view=%d ctl=$%02X lpf=$%06X)\n",
+			(unsigned)lo, value, x->view_here, x->control, m68k->last_prefetch_address);
+		fflush(stderr);
+		return;
+	}
 	if (!(lo >= 0x0200 && lo < 0x0380)) {
 		return;
 	}
