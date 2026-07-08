@@ -620,6 +620,32 @@ static void update_kill(genesis_context *gen, uint8_t value)
 	// $FFC40D1C diagnosis: knowing the exact moment HereAssert goes on/off
 	// vs. the moment the patch's LEA-SUBA-RTE runs tells us whether the
 	// patch is correctly inside safe-RAM or not.
+	// F5: kForce ($08) written from the RAM-resident crash swapper ($FFE000,
+	// Exceptions.c) = the OS caught a fatal 68K exception and is rebooting.
+	// Dump the supervisor stack: the exception frame (SR+PC, or group-0
+	// FC+addr+SR+PC) names the faulting vector + PC that killed the fight.
+	if ((value & 0x08) && !(old & 0x08) && gen->m68k && gen->work_ram) {
+		m68k_context *m = gen->m68k;
+		uint32_t lpf = m->last_prefetch_address;
+		if ((lpf & 0xFFF000) == 0xFFE000 || (lpf & 0xFF0000) == 0xFF0000) {
+			uint32_t a7 = m->aregs[7];
+			uint8_t *wr = (uint8_t *)gen->work_ram;
+			fprintf(stderr, "[xband-crash] kForce from swapper lpf=$%06X A7=$%06X — supervisor stack (exception frame):\n", lpf, a7);
+			for (int i = 0; i < 32; i += 2) {
+				uint32_t aa = (a7 + i) & 0xFFFF;
+				uint16_t w = (wr[aa ^ 1] << 8) | wr[(aa + 1) ^ 1];
+				fprintf(stderr, " %04X", w);
+				if ((i & 14) == 14) fprintf(stderr, "\n");
+			}
+			// D6 held $003D0300 across the transitions — dump full regs too.
+			fprintf(stderr, "[xband-crash]  D:");
+			for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", m->dregs[r]);
+			fprintf(stderr, "\n[xband-crash]  A:");
+			for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", m->aregs[r]);
+			fprintf(stderr, "\n");
+			fflush(stderr);
+		}
+	}
 	if (old != value && gen->m68k) {
 		m68k_context *m = gen->m68k;
 		uint8_t enbl_h = x->regs[KENBLH_OFF];
