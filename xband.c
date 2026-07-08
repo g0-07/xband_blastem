@@ -109,8 +109,9 @@ static struct {
 } g_patch_trace = {0};
 
 #define BIT_ROM_HI       0x04   // kRomHi: XBAND-ROM appears at high cart-space, SRAM at low
-#define BIT_HERE_ASSERT  0x01   // kHereAssert (in kill register): FRED transparent — game cart visible
+#define BIT_HERE_ASSERT  0x01   // kHereAssert (kill register): "Here" = cannot see cart (harddef.a) — XBAND map visible
 #define BIT_DEC_EXCEPT   0x04   // kDecExcept (in kill register): kill on exception decode
+#define BIT_KILL_FORCE   0x08   // kForce (kill register): hard reset to not-here (Exceptions.c crash swapper)
 // Register-offset shortcuts used by update_kill's log line (full table at line ~468).
 #define KENBLL_OFF 0x6C
 #define KENBLH_OFF 0x6D
@@ -700,18 +701,35 @@ static void xband_apply_soft(genesis_context *gen)
 // runs from $3C0xxx or through the zpexec hook; exception decode happens
 // between JIT blocks).
 // Transition modes for the HERE depth counter (statusbits bits 2:0; the
-// latch itself is depth > 0). Derived from SSF2's comein/goaway arithmetic:
+// latch itself is depth > 0). Contract reconstructed from the shell's
+// comein/goaway/mapos/mapgame (ssf2.a, mk2.a) + SegaOS GameID.c /
+// Exceptions.c / ROMLoader.c:
 //  - HERE_EXCEPTION_PUSH: exception decode with kDecExcept armed pushes a
-//    new HERE level (the Line-A/TRAP call-gate entry).
-//  - HERE_ASSERT (transAddr hit, kHereAssert=1): from the game (depth 0)
-//    this ENTERS HERE (mapos); from a nested level (depth >= 2) it unwinds
-//    one level while staying HERE (goaway1's fixsh1lp loop). At depth 1 it
-//    stays put.
-//  - HERE_DEASSERT (transAddr hit, kHereAssert=0): unwind one level toward
-//    the game (mapgame / goaway's fixsh0lp + ganot1).
+//    new HERE level (the Line-A/IRQ call-gate entry). Ghost push: memory
+//    view stays on the game map.
+//  - HERE_ASSERT (transAddr hit, kill=$01 HereAssert w/o DecExcept): ENTER
+//    one level deeper, view -> OS. mapos runs from IRQ context where the
+//    entry push already holds depth 1: it must nest to 2 (mapgame's
+//    deassert then returns to 1, goaway's depth-minus-entry arithmetic
+//    sees 1-1=0 instead of 0-1=255 toggles) and the view must flip even
+//    though depth was nonzero. The old "stays put at depth 1 + view only
+//    on 0->1" left dotimeout's OSHandleGameError running on the GAME map:
+//    osoffs/OS-RAM returns ($21F8E2/$226ADA) executed banked graphics ->
+//    wild runner at $245218 -> confetti maps. GameID.c's ReadGameID out-
+//    hit is the same mode at OS depth (pairs with its return deassert).
+//  - HERE_ASSERT_UNWIND (transAddr hit, kill=$05 HereAssert+DecExcept):
+//    goaway1's fixsh1lp/final — pop one level, STAY here (view -> OS).
+//  - HERE_DEASSERT (transAddr hit, HereAssert=0): unwind one level toward
+//    the game (mapgame / goaway's fixsh0lp + ganot1 / my70's stale-kill
+//    jmp). View returns to the game map ONLY when the committed ctl has
+//    kRomHi set (mapgame $16, goaway $06): ReadGameID's return hit runs
+//    at ctl=$12 (kRomHi=0, CheckCart window open) and must keep the OS
+//    mapped. kill kForce ($08, crash swapper "move us to not-here mode")
+//    resets the depth outright.
 #define HERE_DEASSERT       0
 #define HERE_ASSERT         1
 #define HERE_EXCEPTION_PUSH 2
+#define HERE_ASSERT_UNWIND  3
 
 static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char *why)
 {
@@ -719,14 +737,18 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	uint8_t prev_depth = x->here_depth;
 	switch (mode) {
 	case HERE_EXCEPTION_PUSH:
+	case HERE_ASSERT:
 		if (x->here_depth < 7) {
 			x->here_depth++;
 		}
 		break;
-	case HERE_ASSERT:
-		x->here_depth = x->here_depth >= 2 ? x->here_depth - 1 : 1;
-		break;
-	default:
+	case HERE_DEASSERT:
+		if (x->kill & BIT_KILL_FORCE) {
+			x->here_depth = 0;
+			break;
+		}
+		// fall through
+	default: // HERE_ASSERT_UNWIND
 		if (x->here_depth) {
 			x->here_depth--;
 		}
@@ -738,17 +760,36 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	// on the game map — the Line-A/TRAP handlers dispatch off the injected
 	// word at the faulting address and call game routines directly
 	// (ssf2.a v014: `jsr $48a6.w`); their own code lives in the always-
-	// mapped $3C0000 fixed window. Only transAddr hits move the view:
-	// assert=1 on a real entry (depth was 0: mapos/returnToOS), assert=0
-	// once the depth unwinds to 0 (mapgame / goaway's final hit).
+	// mapped $3C0000 fixed window. Only transAddr hits move the view, and
+	// the view follows the HIT's request level (not the depth): assert
+	// hits force the OS map regardless of prior depth (mapos from IRQ
+	// context runs at depth 1), deassert hits return to the game map only
+	// when the committed ctl has kRomHi — ReadGameID's kill=$00 return hit
+	// at ctl=$12 (kRomHi=0) stays on the OS map (see mode table above).
 	uint8_t new_view = x->view_here;
-	if (mode == HERE_ASSERT && prev_depth == 0) {
+	if (mode == HERE_ASSERT || mode == HERE_ASSERT_UNWIND) {
 		new_view = 1;
-	} else if (mode == HERE_DEASSERT && x->here_depth == 0) {
+	} else if (mode == HERE_DEASSERT && (x->control & BIT_ROM_HI)) {
 		new_view = 0;
 	}
 	int status_changed = x->here_latch != effective;
 	int view_changed = x->view_here != new_view;
+	// Full transition trace (first batch + every view change): pure depth
+	// bookkeeping used to early-return BEFORE any log line, which hid the
+	// boot's assert/deassert pairing when diagnosing view-stuck states.
+	{
+		static const char *mode_names[] = {"deassert", "assert", "push", "assert-unwind"};
+		static int hit_log = 0;
+		if (view_changed || hit_log < 120) {
+			hit_log++;
+			fprintf(stderr, "[xband-here] %s depth %d->%d view %d->%d latch %d->%d (%s) kill=$%02X ctl=$%02X pc=$%06X\n",
+				mode_names[mode & 3], prev_depth, x->here_depth,
+				x->view_here, new_view, x->here_latch, effective,
+				why, x->kill, x->control,
+				gen->m68k ? gen->m68k->last_prefetch_address : 0);
+			fflush(stderr);
+		}
+	}
 	if (!status_changed && !view_changed) {
 		return; // pure depth bookkeeping
 	}
@@ -815,19 +856,7 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 		// the status latch: a ghost push is still game time — the GameTalk
 		// handlers keep reading/sending through the paced game-side paths.
 	}
-	// With the IRQ/TRAP depth pushes, latch 0<->1 flips happen on every VBL
-	// and every trap gate (120+/s). Log the first batch for boot/install
-	// diagnosis, then only the rare view transitions.
-	{
-		static int here_log = 0;
-		if (view_changed || here_log < 60) {
-			here_log++;
-			fprintf(stderr, "[xband-here] latch -> %d depth=%d view=%d (%s)  kill=$%02X ctl=$%02X pc=$%06X\n",
-				new_here, x->here_depth, new_view, why, x->kill, x->control,
-				gen->m68k ? gen->m68k->last_prefetch_address : 0);
-			fflush(stderr);
-		}
-	}
+	// (transition trace happens above, before the bookkeeping early-return)
 	if (view_changed) {
 		x->view_here = new_view;
 		// Pacing + tunnel routing are properties of the game-view phases.
@@ -841,12 +870,32 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 }
 
 // transAddr/magicAddr access: commit staged kill/ctl, then transfer the
-// kHereAssert REQUEST bit into the HERE latch.
+// kHereAssert REQUEST bit into the HERE latch. kDecExcept alongside
+// HereAssert selects goaway1's stay-HERE unwind (kill=$05) instead of a
+// nesting entry (kill=$01, mapos).
 static void xband_trans_addr_hit(genesis_context *gen, const char *why)
 {
 	xband *x = gen->extra;
 	xband_apply_soft(gen);
-	xband_set_here_latch(gen, x->kill & BIT_HERE_ASSERT ? HERE_ASSERT : HERE_DEASSERT, why);
+	// Every IRQ handler exits through a magicAddr hit (my70's unwind jmp,
+	// goaway/goaway1's final jmp, mapgame) — so a hit ends the current IRQ
+	// push "episode". The old reset relied on a sub-$200 DATA read seeing
+	// int_ack==0 between interrupts; my70's HBlank path does none (it reads
+	// $A614/VDP only), so with SSF2's in-fight HInt counter ($8A1F, ~7 HInts
+	// per frame) every HInt after the first kept irq_push_level==4 and was
+	// SWALLOWED -> no push -> latch=0 -> my70's pc-relative dispatch table
+	// read served CART bytes -> garbage VSRAM/reg writes (white screen) or
+	// a wild jsr (Line-F -> OS vector $201794 fatal). The GET78 double-push
+	// guard is unaffected: those reads happen in the handler PROLOG, before
+	// any magicAddr hit.
+	x->irq_push_level = 0;
+	uint8_t mode;
+	if (x->kill & BIT_HERE_ASSERT) {
+		mode = (x->kill & BIT_DEC_EXCEPT) ? HERE_ASSERT_UNWIND : HERE_ASSERT;
+	} else {
+		mode = HERE_DEASSERT;
+	}
+	xband_set_here_latch(gen, mode, why);
 }
 
 // Mirror of the JIT write-handler's ram_code_flags test (backend_x86.c) for
@@ -1196,6 +1245,16 @@ static void *xband_ssf2_bank_b(uint32_t address, void *context, uint8_t value)
 	}
 	uint8_t bank = value & 0x1F;
 	if (x->ssf2_banks[window] != bank) {
+		// Replay any pending VDP-DMA source reads BEFORE the bank flips:
+		// real hardware stalls the 68K for the whole 68K->VDP DMA, so the
+		// streamer's "set bank -> trigger DMA -> restore bank 7" sequence
+		// ($8A8 loader) is race-free there. BlastEm defers the source reads
+		// into vdp_run — without this sync the CPU's restore write wins and
+		// the replayed reads fetch from bank 7 instead of the job's bank
+		// (SSF2 fighter palettes came back all-$0000 -> black P1 fighter).
+		if (gen->vdp && gen->vdp->cycles < m68k->current_cycle) {
+			vdp_run_context_full(gen->vdp, m68k->current_cycle);
+		}
 		x->ssf2_banks[window] = bank;
 		// The bytes behind any already-translated code in this 512 KB window
 		// just changed — retire those translations, then re-aim active patch
@@ -1317,6 +1376,19 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			x->irq_push_level = 0; // episode over — re-arm the IRQ push
 		}
 		uint8_t vec_push = 0;
+		// Diag: a swallowed IRQ vector fetch (episode guard blocked the push)
+		// leaves my70 running at latch=0 -> its dispatch-table read serves
+		// CART bytes. Count both outcomes to verify the episode-reset fix.
+		if (x->ssf2_banking && (x->kill & 0x04) && m68k->int_ack && !(address & 2) &&
+		    address == 0x60u + 4u * (uint32_t)(m68k->int_ack & 7u) &&
+		    x->irq_push_level == (uint8_t)m68k->int_ack) {
+			static unsigned swallowed;
+			if (((++swallowed) & 0x3F) == 1) {
+				fprintf(stderr, "[xband-push] SWALLOWED vector fetch #%u (level %u, lpf=$%06X)\n",
+					swallowed, (unsigned)(m68k->int_ack & 7), m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+		}
 		if ((x->kill & 0x04) && x->regs[KVTABLE_L_OFF] && !(address & 2)) {
 			if (address >= 0x08 && address < 0x30 && !x->here_latch) {
 				vec_push = 1;
@@ -2010,16 +2082,45 @@ static uint16_t xband_reg_read_w(uint32_t address, void *context)
  */
 extern uint8_t xband_dma_read_active; // genesis.c: inside a VDP-DMA source read
 
+// kSafeRamBase/Bnd window ([regs $61:$60]<<6 .. [regs $65:$64]<<6): the FRED
+// SRAM only appears at addresses INSIDE this window (both MK2 and SSF2
+// program [$3C0000,$3D0000) — myrambase/myrambound in the patch sources).
+// The rest of the $3C0000-$3FFFFF fixed region stays BANKED CART even at
+// here_latch=1/ctl=$16: SSF2's in-fight VBL decompressor streams stage
+// nametables through $3D0000+ (window 7, banks 7/8) from inside the pushed
+// handler — serving the SRAM mirror there fed it garbage maps (the confetti
+// planes; sprites/portraits load elsewhere and stayed clean).
+static int xband_fixed_in_ram_window(xband *x, uint32_t address)
+{
+	uint32_t base = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
+	uint32_t bnd  = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+	uint32_t a = address & 0xFFFFFF;
+	return a >= base && a < bnd;
+}
+
 static uint16_t xband_fixed_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
+	     !xband_fixed_in_ram_window(x, address))) {
 		// diag: count game-view cart-passthrough reads (gate ctl bit clear)
 		static unsigned n1; if (((++n1) & 0x3FFF) == 1)
 			fprintf(stderr, "[xband-fixed] cart-passthrough reads=%u (last @$%06X ctl=$%02X)\n", n1, address, x->control);
+		// diag: patch-code region ($3C1000-$3C3FFF holds the installed shell:
+		// my70 dispatch table, singlevbl, goaway). A cart-passthrough read
+		// here means a handler is running WITHOUT its HERE push -> garbage
+		// offsets -> confetti/wild jsr. Log the first few with context.
+		if ((address & 0xFFF000) >= 0x3C1000 && (address & 0xFFF000) < 0x3C4000 && !xband_dma_read_active) {
+			static unsigned n3; if (++n3 <= 24) {
+				fprintf(stderr, "[xband-fixed] PATCH-REGION cart read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X int_ack=%d)\n",
+					n3, address, x->here_latch, x->control,
+					m68k->last_prefetch_address, m68k->int_ack);
+				fflush(stderr);
+			}
+		}
 		return x->game_cart[(xband_game_addr(x, address) & x->game_cart_mask) >> 1];
 	}
 	if (!x->view_here && x->game_cart) {
@@ -2036,7 +2137,8 @@ static uint8_t xband_fixed_read_b(uint32_t address, void *context)
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
+	     !xband_fixed_in_ram_window(x, address))) {
 		return ((uint8_t *)x->game_cart)[(xband_game_addr(x, address) & x->game_cart_mask) ^ 1];
 	}
 	return ((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
@@ -2048,7 +2150,8 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
+	     !xband_fixed_in_ram_window(x, address))) {
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	// Fold onto the low mirror: patch code is translated at $3C0xxx, and the
@@ -2070,7 +2173,8 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)))) {
+	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
+	     !xband_fixed_in_ram_window(x, address))) {
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
