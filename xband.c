@@ -1817,7 +1817,28 @@ static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 		// UART register dispatch first — these have semantic side effects
 		// beyond plain storage.
 		switch (reg_off) {
-		case FRED_OFF_KMSTATUS1:     xband_uart_write_control1(&x->uart, value); return context;
+		case FRED_OFF_KMSTATUS1:
+			// kMresetModem (bit 1) while in GameTalk = firmware reboot mid-
+			// game (F5: "reset to XBAND title during the fight"). The reboot
+			// is triggered EARLIER by an unhandled 68K exception (Exceptions.c
+			// crash swapper) or a fatal error; dump the exception ring + the
+			// game-error vars so we can tell which. Fires only on the
+			// game->reset edge (gt_mode still set).
+			if ((value & 0x02) && x->uart.gt_mode) {
+				m68k_context *mc = gen->m68k;
+				fprintf(stderr, "[xband-reset] firmware reboot (kMresetModem) during GameTalk lpf=$%06X kill=$%02X ctl=$%02X view=%d\n",
+					mc ? mc->last_prefetch_address : 0, x->kill, x->control, x->view_here);
+				fprintf(stderr, "[xband-reset] last 8 pushed exception frames (newest last):\n");
+				for (int k = 8; k >= 1; k--) {
+					if (x->push_ring_n < (unsigned)k) continue;
+					unsigned idx = (x->push_ring_n - k) & 15;
+					fprintf(stderr, "    vec#%u sr=$%04X pc=$%06X a7=$%06X lpf=$%06X\n",
+						x->push_ring[idx].vec, x->push_ring[idx].sr,
+						x->push_ring[idx].pc, x->push_ring[idx].a7, x->push_ring[idx].lpf);
+				}
+				fflush(stderr);
+			}
+			xband_uart_write_control1(&x->uart, value); return context;
 		case FRED_OFF_KTXBUFF:       xband_uart_write_tx      (&x->uart, value); return context;
 		case FRED_OFF_KGUARD:        /* informational, ignore */                 return context;
 		case FRED_OFF_KBCNT:         xband_uart_write_baud_lo (&x->uart, value); return context;
