@@ -1881,6 +1881,27 @@ static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 			// Ungated kEnblL/H logging — these gate patch_engine + the
 			// $0..$FFFF "soft mirror" (kEnblH bit 7 = zero_page_enable).
 			// Critical for the L5 diagnosis of low-cart routing.
+			// returnToOS detector: clearhes (ssf2.a) zeroes kEnblL as the
+			// patch tears down before OSGameOver -> reset to XBAND logo. If
+			// this fires during a game (view_here=0) it IS the reset the user
+			// sees after character select. Dump the exception ring so we can
+			// tell an unexpected 68K fault (fresh vec entry) from a GameTalk
+			// sync error (stale ring): the two have different fixes.
+			if (offset == KENBLL_OFF && old != 0 && value == 0 && !x->view_here) {
+				m68k_context *mc = gen->m68k;
+				fprintf(stderr, "[xband-returnToOS] kEnblL cleared in game view (RESET to XBAND OS) lpf=$%06X kill=$%02X ctl=$%02X\n",
+					mc ? mc->last_prefetch_address : 0, x->kill, x->control);
+				fprintf(stderr, "[xband-returnToOS] last 6 pushed exception frames (newest last):\n");
+				for (int k = 6; k >= 1; k--) {
+					unsigned idx = (x->push_ring_n - k) & 15;
+					if (x->push_ring_n >= (unsigned)k) {
+						fprintf(stderr, "    vec#%u sr=$%04X pc=$%06X a7=$%06X lpf=$%06X\n",
+							x->push_ring[idx].vec, x->push_ring[idx].sr,
+							x->push_ring[idx].pc, x->push_ring[idx].a7, x->push_ring[idx].lpf);
+					}
+				}
+				fflush(stderr);
+			}
 			if (old != value && (offset == KENBLL_OFF || offset == KENBLH_OFF)) {
 				m68k_context *mctx = gen->m68k;
 				fprintf(stderr,
