@@ -961,28 +961,26 @@ static void xband_trace_dtab_write(xband *x, m68k_context *m68k,
 {
 	uint32_t a = address & 0xFFFFFF;
 	uint32_t lo = a & 0xFFFF;
-	// This run's game dispatch table sits at SRAM $021C (both peers,
-	// deterministic heap); selector 29 (kOSGTSessionEstablishSynch) is the
-	// 8-byte entry at $0304. Watch exactly that slot plus the zero-page
-	// game vectors — the boot heap fill ($DEAD/$FACE) already floods the
-	// wider region past the log limit.
-	if (!((a < 0x100 && a >= 0xC0) || (lo >= 0x0304 && lo < 0x030C))) {
+	// Focus: the GAME dispatch table (this run's heap: base $021C, entries
+	// 8 bytes). InstallGameFunction writes the OS function ptr + globals per
+	// selector; the crash reads $2AAAADAD from slot 29's .function ($0304).
+	// Watch the whole game table $021C-$0350 (selectors 0..38+) — EVERY
+	// write, never rate-limited (rare) — so we catch both the boot install
+	// AND any corrupting write, with value + PC + latch/view. Zero-page is
+	// already confirmed healthy; drop it.
+	if (!(lo >= 0x0200 && lo < 0x0380)) {
 		return;
 	}
-	if (a >= 0xC8 && a < 0xCC) {
-		return; // gTicks — written every frame, pure spam
+	// Skip the NewMemory heap-fill pattern ($DEAD/$FACE from pc=$222C32) —
+	// pure allocation noise, not a dispatch install.
+	if (value == 0xDEAD || value == 0xFACE) {
+		return;
 	}
-	if (a >= 0xD4 && a < 0xD8) {
-		return; // gGameGlobalsStack pointer — every dispatcher call, spam
-	}
-	static unsigned n; n++;
-	if (n <= 48 || (n & 0x1FF) == 0) {
-		fprintf(stderr, "[xband-dtab] %s @$%06X <- $%X (latch=%d ctl=$%02X view=%d lpf=$%06X)\n",
-			sink ? "write" : "DROPPED", a, value,
-			x->here_latch, x->control, x->view_here,
-			m68k->last_prefetch_address);
-		fflush(stderr);
-	}
+	fprintf(stderr, "[xband-dtab] %s @$%06X <- $%X (latch=%d ctl=$%02X view=%d lpf=$%06X)\n",
+		sink ? "write" : "DROPPED", a, value,
+		x->here_latch, x->control, x->view_here,
+		m68k->last_prefetch_address);
+	fflush(stderr);
 }
 
 static void *xband_write_b(uint32_t address, void *context, uint8_t value)
@@ -2204,61 +2202,42 @@ static int xband_fixed_in_ram_window(xband *x, uint32_t address)
 	return a >= base && a < bnd;
 }
 
+// Game-view ($view_here=0) routing decision for the $3C0000-$3FFFFF fixed
+// region: does this access see BANKED CART (return 1) or the FRED SRAM
+// (return 0)?  Two — and ONLY two — cases go to cart:
+//   1. VDP-DMA source reads: the 68K is bus-stalled, FRED serves the DMA
+//      with the plain banked game view (Dhalsim frames, tile stripes).
+//   2. Addresses OUTSIDE the 16 KB decoded window [$3C0000,$3C4000): that
+//      is the game's own banked window-7 territory ($3D0000+) — stage
+//      nametables, char/effect streams.
+// Everything INSIDE the 16 KB window is FRED-internal SRAM for BOTH patches
+// (dispatch table, my70 table, patch vars, comein/goaway) and must decode
+// as SRAM regardless of the HERE latch or ctl.kEnFixedInternal. The old
+// `!here_latch && !ctl$10 -> cart` gate predated the 16 KB clamp: it was
+// meant to catch game streaming, but that streaming lives at $3D0000+
+// (now handled by case 2). Inside the window the gate was actively WRONG —
+// the OS GameDispatcher reads its table at $3C0304 during GameTalk at
+// here_latch=0/ctl=$06 and got $2AAAADAD cart garbage -> jsr wild ->
+// $201678 (the ring-restart "F4" crash). Dropping the gate also removes
+// my70's fragile dependency on the IRQ-push forcing latch=1.
+static int xband_fixed_serves_cart(xband *x, uint32_t address)
+{
+	if (!x->game_cart) {
+		return 0;
+	}
+	if (xband_dma_read_active) {
+		return 1;
+	}
+	return !xband_fixed_in_ram_window(x, address);
+}
+
 static uint16_t xband_fixed_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
-	     !xband_fixed_in_ram_window(x, address))) {
-		// diag: count game-view cart-passthrough reads (gate ctl bit clear)
-		static unsigned n1; if (((++n1) & 0x3FFF) == 1)
-			fprintf(stderr, "[xband-fixed] cart-passthrough reads=%u (last @$%06X ctl=$%02X)\n", n1, address, x->control);
-		// diag: patch-code region ($3C1000-$3C3FFF holds the installed shell:
-		// my70 dispatch table, singlevbl, goaway). A cart-passthrough read
-		// here means a handler is running WITHOUT its HERE push -> garbage
-		// offsets -> confetti/wild jsr. Log the first few with context.
-		if ((address & 0xFFF000) >= 0x3C1000 && (address & 0xFFF000) < 0x3C4000 && !xband_dma_read_active) {
-			static unsigned n3; if (++n3 <= 24) {
-				fprintf(stderr, "[xband-fixed] PATCH-REGION cart read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X int_ack=%d)\n",
-					n3, address, x->here_latch, x->control,
-					m68k->last_prefetch_address, m68k->int_ack);
-				fflush(stderr);
-			}
-		}
+	if (!x->view_here && xband_fixed_serves_cart(x, address)) {
 		return x->game_cart[(xband_game_addr(x, address) & x->game_cart_mask) >> 1];
-	}
-	if (!x->view_here && x->game_cart) {
-		// diag: game runs but ctl bit $10 SET -> SRAM served to the game
-		static unsigned n2; if (((++n2) & 0x3FFF) == 1)
-			fprintf(stderr, "[xband-fixed] game-time SRAM reads=%u (last @$%06X ctl=$%02X)\n", n2, address, x->control);
-		// diag: SRAM served ABOVE the installed patch area ($3C0000-$3C3FFF
-		// holds shell code + vars). Reads up here in game time are suspect —
-		// the game streams window-7 data through these bus addresses and
-		// expects CART (corrupt shadow/hit-spark tiles).
-		if ((address & 0xFFFF) >= 0x4000) {
-			static unsigned n5; n5++;
-			if (n5 <= 24 || (n5 & 0x3FF) == 0) {
-				fprintf(stderr, "[xband-fixed] HIGH-SRAM read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X)\n",
-					n5, address, x->here_latch, x->control,
-					m68k->last_prefetch_address);
-				fflush(stderr);
-			}
-		}
-		// diag: window SRAM served to GAME code (lpf outside the fixed
-		// region) in ANY latch/ctl state — a banked window-7 data stream
-		// that expects CART. Suspect for Dhalsim's pixelated attack frames
-		// (large frames streamed inside the pushed VBL cross the window).
-		if (m68k->last_prefetch_address < 0x3C0000) {
-			static unsigned n6; n6++;
-			if (n6 <= 32 || (n6 & 0x3FF) == 0) {
-				fprintf(stderr, "[xband-fixed] GAME-SRAM read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X)\n",
-					n6, address, x->here_latch, x->control,
-					m68k->last_prefetch_address);
-				fflush(stderr);
-			}
-		}
 	}
 	return ((uint16_t *)gen->save_storage)[(address & 0xFFFF) >> 1];
 }
@@ -2268,9 +2247,7 @@ static uint8_t xband_fixed_read_b(uint32_t address, void *context)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
-	     !xband_fixed_in_ram_window(x, address))) {
+	if (!x->view_here && xband_fixed_serves_cart(x, address)) {
 		return ((uint8_t *)x->game_cart)[(xband_game_addr(x, address) & x->game_cart_mask) ^ 1];
 	}
 	return ((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
@@ -2281,9 +2258,7 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
-	     !xband_fixed_in_ram_window(x, address))) {
+	if (!x->view_here && xband_fixed_serves_cart(x, address)) {
 		xband_trace_dtab_write(x, m68k, 0x3C0000 | (address & 0xFFFF), value, 0);
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
@@ -2306,9 +2281,7 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	if (!x->view_here && x->game_cart &&
-	    (xband_dma_read_active || (!x->here_latch && !(x->control & 0x10)) ||
-	     !xband_fixed_in_ram_window(x, address))) {
+	if (!x->view_here && xband_fixed_serves_cart(x, address)) {
 		xband_trace_dtab_write(x, m68k, 0x3C0000 | (address & 0xFFFF), value, 0);
 		return context; // window not decoded: write hits cart ROM — no-op
 	}
@@ -2471,14 +2444,15 @@ void xband_dump_state(uint32_t fault_addr)
 		fprintf(stderr, "\n");
 		uint32_t dtab = ((uint32_t)ss[0xD8 >> 1] << 16) | ss[0xDA >> 1];
 		if ((dtab & 0xFFFF0000) == 0 && dtab < 0xFF00) {
-			fprintf(stderr, "  dispatch table @SRAM $%04X (first 12 selectors):\n", dtab);
-			for (int sel = 0; sel < 12; sel++) {
+			fprintf(stderr, "  dispatch table @SRAM $%04X (selectors 0..38):\n", dtab);
+			for (int sel = 0; sel < 39; sel++) {
 				uint32_t off = (dtab + sel * 8) & 0xFFFF;
 				uint32_t a1 = ((uint32_t)ss[off >> 1] << 16) | ss[(off + 2) >> 1];
 				uint32_t g1 = ((uint32_t)ss[(off + 4) >> 1] << 16) | ss[(off + 6) >> 1];
-				fprintf(stderr, "    sel %2d: addr=$%08X globals=$%08X%s\n",
-					sel, a1, g1,
-					(a1 & 0x00FF0000) == 0x00AA0000 || (a1 >> 24) == 0xAA ? "  <-- GARBAGE?" : "");
+				int bad = (a1 & 0xFF000000) == 0xAA000000 || (a1 & 0x00FF0000) == 0x00AA0000 ||
+				          (a1 & 0xFFFF) == 0xADAD;
+				fprintf(stderr, "    sel %2d @$%04X: addr=$%08X globals=$%08X%s\n",
+					sel, off, a1, g1, bad ? "  <-- GARBAGE" : "");
 			}
 		}
 	}
