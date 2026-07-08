@@ -563,13 +563,28 @@ static void update_control(genesis_context *gen, uint8_t value)
 		// bit $06<->$16 on EVERY game-time VBL/handler entry (~5/frame). An
 		// unconditional 256 KB flush per toggle re-stubbed the whole patch
 		// handler region every frame -> ~2 GB of retranslation churn ->
-		// jit-arena EXHAUSTED during the SSF2 key-config countdown (crash).
+		// jit-arena EXHAUSTED (SSF2 key-config countdown crash; RR3 race-start).
 		// Only flush when real CODE was actually written into the window
 		// since the last flush (install / ring re-install); steady-state
 		// toggles don't change the bytes. Code writes elsewhere already go
 		// through m68k_handle_code_write incrementally.
-		m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
+		//
+		// BOUND the flush to the sub-range actually dirtied since the last
+		// flush. RR3 re-installs a small control block every game and toggles
+		// comein/goaway per frame; a full 256 KB flush per toggle re-translated
+		// the whole executed window each frame (append-only arena, no reclaim)
+		// -> 488 MB in ~200 frames -> EXHAUSTED. The tracked writes already hit
+		// m68k_handle_code_write, so re-flushing only [lo,hi] is a bounded,
+		// idempotent catch-up. Fall back to the full window only for the
+		// boot-time forced-dirty case (no per-write addresses tracked).
+		if (x->fixed_dirty_lo <= x->fixed_dirty_hi) {
+			m68k_invalidate_code_range(gen->m68k, x->fixed_dirty_lo, x->fixed_dirty_hi + 2);
+		} else {
+			m68k_invalidate_code_range(gen->m68k, 0x3C0000, 0x400000);
+		}
 		x->fixed_code_dirty = 0;
+		x->fixed_dirty_lo = 0xFFFFFFFF;
+		x->fixed_dirty_hi = 0;
 	}
 	// Snapshot dump on first kEnFixedInternal transition — kept for
 	// regression diagnostics; tiny overhead since it fires once.
@@ -2098,8 +2113,21 @@ static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 			int vtable_changed = old != value && (
 				offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF
 			);
-			if (patch_changed) {
-				m68k_invalidate_code_range(m68k, 0, 0x3BC000);
+			// xband_sync_patch_overlays() below already invalidates each
+			// affected vector's match address individually (old-restore +
+			// new-set, see the [addr,addr+2] calls in sync). The old
+			// unconditional [0,0x3BC000) (3.8 MB) bulk flush on EVERY vector
+			// slot edit was redundant with that — and RR3's race renderer
+			// rewrites patch vectors ~1000×/race, so the bulk flush churned
+			// the append-only JIT arena (3.8 MB × 1037 = 3.96 GB) -> EXHAUSTED
+			// mid-race. Rely on sync's targeted per-vector invalidation for
+			// offset<44. Only the kEnblH bit7 (zero_page_enable) toggle changes
+			// routing sync doesn't cover (its vec_en excludes bit7) — bound
+			// that to the zero-page vector region. (void patch_changed: still
+			// used by the trace gate below.)
+			(void)patch_changed;
+			if (kenbl_bit7_changed) {
+				m68k_invalidate_code_range(m68k, 0, 0x400);
 			}
 			// Keep the game_cart TRAP overlays in sync with the slot
 			// addresses, enable masks and vtable pointer — and retoggle the
@@ -2450,6 +2478,8 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 		if (xband_code_flagged(m68k, lo)) {
 			m68k_handle_code_write(lo, m68k);
 			x->fixed_code_dirty = 1; // real code changed -> arm the bulk flush
+			if (lo < x->fixed_dirty_lo) x->fixed_dirty_lo = lo;
+			if (lo > x->fixed_dirty_hi) x->fixed_dirty_hi = lo;
 		}
 	}
 	return context;
@@ -2472,6 +2502,8 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 		if (xband_code_flagged(m68k, lo)) {
 			m68k_handle_code_write(lo, m68k);
 			x->fixed_code_dirty = 1; // real code changed -> arm the bulk flush
+			if (lo < x->fixed_dirty_lo) x->fixed_dirty_lo = lo;
+			if (lo > x->fixed_dirty_hi) x->fixed_dirty_hi = lo;
 		}
 	}
 	return context;
@@ -3064,6 +3096,8 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	x->here_depth = 1;  // one HERE level armed (latch = depth > 0)
 	x->view_here = 1;   // memory view boots on the FRED map too
 	x->fixed_code_dirty = 1; // guarantee the first kEnFixedInternal bulk flush
+	x->fixed_dirty_lo = 0xFFFFFFFF; // no per-write addrs tracked yet -> boot flush is full-window
+	x->fixed_dirty_hi = 0;
 	// safe-RAM and safe-ROM both backed by separate buffers for now. We
 	// haven't pinned down the right FRED alias yet — empirically
 	// save_storage doesn't have the patch code at offset $8B8 (mapgame's
