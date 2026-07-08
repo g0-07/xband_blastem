@@ -112,6 +112,13 @@ static struct {
 #define BIT_HERE_ASSERT  0x01   // kHereAssert (kill register): "Here" = cannot see cart (harddef.a) — XBAND map visible
 #define BIT_DEC_EXCEPT   0x04   // kDecExcept (in kill register): kill on exception decode
 #define BIT_KILL_FORCE   0x08   // kForce (kill register): hard reset to not-here (Exceptions.c crash swapper)
+
+// genesis.c: set while replaying a VDP-DMA source read inside vdp_run. On
+// real hardware the 68K is stalled for the whole 68K->VDP DMA, so FRED
+// serves those reads with the plain game bus view — no HERE latch, no
+// ctl-gated windows, no safe-ROM overlay (see the dma checks in
+// xband_read_w and xband_fixed_*).
+extern uint8_t xband_dma_read_active;
 // Register-offset shortcuts used by update_kill's log line (full table at line ~468).
 #define KENBLL_OFF 0x6C
 #define KENBLH_OFF 0x6D
@@ -1610,13 +1617,21 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	// uses the LATCH, not kill.kHereAssert (which is only the request —
 	// see xband.h). The zero-page mirror above still wins for $0..$FF.
 	if (!x->view_here && x->game_cart && address < 0x3BC000) {
-		if (xband_safe_rom_hit(x, address)) {
+		if (xband_safe_rom_hit(x, address) && !xband_dma_read_active) {
 			// XBAND ROM overlaid on the cart bus; offset = address within
 			// the 512 KB-aligned window (chunk[4]'s mask semantics).
 			// Diag: SSF2's battle-stage tiles live at ROM $180000-$1FFFFF —
 			// exactly where its patch parks this window (myrombase). If the
 			// game (or VDP DMA) reads stage data through here it gets XBAND
 			// ROM bytes -> corrupt background layer. Log a histogram.
+			//
+			// VDP-DMA source reads BYPASS the overlay (same contract as the
+			// xband_fixed_* dma override, 705b1a9): on hardware the 68K is
+			// stalled and FRED serves DMA with the game bus view. SSF2's
+			// fighter-frame DMAs source straight from $180000+ (Dhalsim's
+			// frames: src=$182480/$183D60 with dst=$B000) — the overlay fed
+			// them XBAND-ROM bytes -> pixelated character. Ken's frames live
+			// below $180000, which is why only some fighters broke.
 			static int srw_log = 0;
 			static uint32_t srw_count = 0;
 			srw_count++;
@@ -2189,6 +2204,19 @@ static uint16_t xband_fixed_read_w(uint32_t address, void *context)
 			if (n5 <= 24 || (n5 & 0x3FF) == 0) {
 				fprintf(stderr, "[xband-fixed] HIGH-SRAM read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X)\n",
 					n5, address, x->here_latch, x->control,
+					m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+		}
+		// diag: window SRAM served to GAME code (lpf outside the fixed
+		// region) in ANY latch/ctl state — a banked window-7 data stream
+		// that expects CART. Suspect for Dhalsim's pixelated attack frames
+		// (large frames streamed inside the pushed VBL cross the window).
+		if (m68k->last_prefetch_address < 0x3C0000) {
+			static unsigned n6; n6++;
+			if (n6 <= 32 || (n6 & 0x3FF) == 0) {
+				fprintf(stderr, "[xband-fixed] GAME-SRAM read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X)\n",
+					n6, address, x->here_latch, x->control,
 					m68k->last_prefetch_address);
 				fflush(stderr);
 			}

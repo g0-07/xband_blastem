@@ -3763,7 +3763,7 @@ int vdp_control_port_write(vdp_context * context, uint16_t value)
 							                context->regs[REG_DMALEN_L]) * 2;
 							uint8_t cd = context->cd & 0xF;
 							uint32_t dst = context->address;
-							if ((cd == 1 && dst >= 0x6000 && dst < 0x8200) || cd == 3) {
+							if ((cd == 1 && dst >= 0x6000 && dst < 0xD600) || cd == 3) {
 								fprintf(stderr, "[xband-dmajob] %s dst=$%04X src=$%06X len=%u\n",
 									cd == 3 ? "CRAM" : "VRAM", dst, src, len);
 								fflush(stderr);
