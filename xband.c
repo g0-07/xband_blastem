@@ -951,30 +951,23 @@ static int xband_code_flagged(m68k_context *m68k, uint32_t address)
 		>> ((final_off >> opts->ram_flags_shift) & 7)) & 1;
 }
 
-// Diag (ring-restart $EC crash): trace writes touching the GameDispatcher
-// state — zero-page game vectors $C0-$FF (esp. gGameDispatchTable $D8) and
-// the dispatch-table region SRAM $1C00-$1E00. `sink`: 1=save_storage,
-// 0=dropped (latch-gated). A dropped table write during the post-ring
-// GameTalk install would leave the table as garbage -> dispatcher jsr wild.
+// Diag (XBAND_DTAB_TRACE=1): trace writes to the game dispatch table region
+// SRAM $0200-$0380. Used to pin the F4 ring-restart crash (which turned out
+// to be a READ-routing bug, not a table write — the table builds correctly
+// exactly once). Off by default; the fill pattern floods otherwise.
 static void xband_trace_dtab_write(xband *x, m68k_context *m68k,
                                    uint32_t address, uint32_t value, int sink)
 {
+	static int en = -1;
+	if (en < 0) { const char *e = getenv("XBAND_DTAB_TRACE"); en = (e && *e && *e != '0'); }
+	if (!en) return;
 	uint32_t a = address & 0xFFFFFF;
 	uint32_t lo = a & 0xFFFF;
-	// Focus: the GAME dispatch table (this run's heap: base $021C, entries
-	// 8 bytes). InstallGameFunction writes the OS function ptr + globals per
-	// selector; the crash reads $2AAAADAD from slot 29's .function ($0304).
-	// Watch the whole game table $021C-$0350 (selectors 0..38+) — EVERY
-	// write, never rate-limited (rare) — so we catch both the boot install
-	// AND any corrupting write, with value + PC + latch/view. Zero-page is
-	// already confirmed healthy; drop it.
 	if (!(lo >= 0x0200 && lo < 0x0380)) {
 		return;
 	}
-	// Skip the NewMemory heap-fill pattern ($DEAD/$FACE from pc=$222C32) —
-	// pure allocation noise, not a dispatch install.
 	if (value == 0xDEAD || value == 0xFACE) {
-		return;
+		return; // NewMemory heap-fill noise
 	}
 	fprintf(stderr, "[xband-dtab] %s @$%06X <- $%X (latch=%d ctl=$%02X view=%d lpf=$%06X)\n",
 		sink ? "write" : "DROPPED", a, value,
