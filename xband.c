@@ -238,6 +238,7 @@ uint8_t xband_detect(uint8_t *rom, uint32_t rom_size)
 // header at $0..$1FF. In that brief window we point mem_pointers[0] at
 // game_cart so the read returns the real cart's bytes; everywhere else
 // keeps the boot-ROM mirror.
+static inline uint32_t xband_game_addr(xband *x, uint32_t address); // fwd (defined below)
 static void xband_recompute_mempointers(genesis_context *gen)
 {
 	xband *x = gen->extra;
@@ -318,6 +319,46 @@ static void xband_recompute_mempointers(genesis_context *gen)
 			gen->m68k->mem_pointers[1] = NULL;
 			gen->m68k->mem_pointers[2] = NULL;
 			gen->m68k->mem_pointers[3] = NULL;
+			// chunk[3] JIT decode shadow when the SafeRam window is relocated
+			// into it (NBA Jam: $290000). mem_pointers[3] stays NULL so runtime
+			// reads/writes use the function path (live save_storage); the AUX
+			// buffer only feeds instruction DECODE. Composite = game_cart base
+			// + XBAND ROM over the safe-ROM window + save_storage over the
+			// SafeRam window. Rebuilt when the windows move or patch code is
+			// (re)written (fixed_code_dirty).
+			uint32_t srab = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
+			uint32_t sreb = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+			int have_saferam = srab >= 0x210000 && srab < 0x300000 && sreb > srab;
+			if (have_saferam && gen->m68k->options) {
+				memmap_chunk *mm3 = (memmap_chunk *)gen->m68k->options->gen.memmap;
+				if (!x->midcart_decode) {
+					x->midcart_decode = calloc(0x300000, 1);
+				}
+				uint32_t key = (srb >> 14) | (srab & 0xFFFF0000);
+				if (x->midcart_key != key || x->midcart_dirty) {
+					uint8_t *dec = (uint8_t *)x->midcart_decode;
+					// base: flat game_cart (mask-wrapped), covers $210000-$300000
+					for (uint32_t a = 0x210000; a < 0x300000; a += 2) {
+						uint32_t ga = (xband_game_addr(x, a) & x->game_cart_mask);
+						((uint16_t *)dec)[a >> 1] = x->game_cart[ga >> 1];
+					}
+					// safe-ROM window overlay (XBAND ROM), part within chunk[3]
+					uint32_t sre = (uint32_t)x->regs[0x70] << 14;
+					for (uint32_t a = (srb < 0x210000 ? 0x210000 : srb); a < sre && a < 0x300000; a += 2)
+						((uint16_t *)dec)[a >> 1] = x->cart_space[(a & 0x7FFFF) >> 1];
+					// SafeRam window overlay (internal SRAM = save_storage)
+					uint16_t *ss = (uint16_t *)gen->save_storage;
+					for (uint32_t a = srab; a < sreb && a < 0x300000; a += 2)
+						((uint16_t *)dec)[a >> 1] = ss[(a & 0xFFFF) >> 1];
+					x->midcart_key = key;
+					x->midcart_dirty = 0;
+					m68k_invalidate_code_range(gen->m68k, 0x210000, 0x300000);
+				}
+				if (mm3[3].buffer != x->midcart_decode) {
+					mm3[3].buffer = x->midcart_decode;
+					m68k_invalidate_code_range(gen->m68k, 0x210000, 0x300000);
+				}
+			}
 		} else {
 			gen->m68k->mem_pointers[0] = x->game_cart;             // $200..$10000
 			gen->m68k->mem_pointers[1] = x->game_cart;             // $10000..$200000
@@ -421,6 +462,26 @@ static inline int xband_safe_rom_hit(xband *x, uint32_t address)
 	uint32_t base = (uint32_t)x->regs[0x74] << 14;
 	uint32_t bnd  = (uint32_t)x->regs[0x70] << 14;
 	return base < bnd && address >= base && address < bnd;
+}
+
+// RELOCATABLE SafeRam window (kSafeRamBase/Bnd, regs $60/$61 base, $64/$65
+// bound; scale addr = b0<<6 | b1<<14). This is the FRED-internal 64 KB SRAM
+// exposed at the patch's chosen address = myrambase. MK2/SSF2 set it to
+// $3C0000 (served by the dedicated fixed chunk); NBA Jam relocates it to
+// $290000 (right above its 2 MB game + the $200000 safe-ROM window), which
+// falls in the function-path chunk[3]. Match only the RELOCATED case here
+// ($200000..$3BC000) — the $3C0000 window is handled by xband_fixed_*.
+// The SRAM is 64 KB and both window bases are 64 KB-aligned, so the SRAM
+// offset is `addr & 0xFFFF` for either. Not gated on latch/ctl (same as the
+// fixed window since the F4 fix): inside the window it is always SRAM.
+static inline int xband_safe_ram_hit(xband *x, uint32_t address)
+{
+	uint32_t base = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
+	uint32_t bnd  = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+	if (base < 0x200000 || base >= 0x3BC000 || bnd <= base) {
+		return 0; // unset, or the $3C0000 fixed window (own chunk)
+	}
+	return address >= base && address < bnd;
 }
 
 // Activated by XBAND_FRED_TRACE=1. Logs every kill/control register write and
@@ -1017,6 +1078,18 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
+	// Relocatable SafeRam window (NBA Jam: $290000) — the patch writes its
+	// globals stack / vars here in game time. Route to internal SRAM (else
+	// they fall to the silent-drop path and the patch's state is lost).
+	if (!x->view_here && xband_safe_ram_hit(x, address)) {
+		uint8_t *ss = (uint8_t *)gen->save_storage;
+		uint32_t off = address & 0xFFFF;
+		if (ss[off ^ 1] != value) {
+			ss[off ^ 1] = value;
+			if (xband_code_flagged(m68k, address)) { m68k_handle_code_write(address, m68k); x->midcart_dirty = 1; }
+		}
+		return context;
+	}
 	if (address >= 0x180 && address <= 0x183) {
 		// kKillHereSoft / kCtlRegSoft — RAM-side alias of the kill/ctl
 		// register pair, same byte-lane semantics as $3BFE00-03: ODD byte
@@ -1104,6 +1177,16 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
+	// Relocatable SafeRam window (NBA Jam: $290000) → internal SRAM.
+	if (!x->view_here && xband_safe_ram_hit(x, address)) {
+		uint16_t *ss = (uint16_t *)gen->save_storage;
+		uint32_t off = address & 0xFFFF;
+		if (ss[off >> 1] != value) {
+			ss[off >> 1] = value;
+			if (xband_code_flagged(m68k, address)) { m68k_handle_code_write(address, m68k); x->midcart_dirty = 1; }
+		}
+		return context;
+	}
 	if (address >= 0x180 && address <= 0x183) {
 		// Word write to the soft alias: low byte lands on the odd (live)
 		// lane — matches the hardware bus behaviour.
@@ -1682,6 +1765,13 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	// uses the LATCH, not kill.kHereAssert (which is only the request —
 	// see xband.h). The zero-page mirror above still wins for $0..$FF.
 	if (!x->view_here && x->game_cart && address < 0x3BC000) {
+		// Relocatable SafeRam window (NBA Jam: $290000) → internal SRAM.
+		// Checked before safe-ROM/cart so the patch's own code/vars there
+		// resolve. DMA still bypasses to cart (bus-master, like the fixed
+		// window).
+		if (xband_safe_ram_hit(x, address) && !xband_dma_read_active) {
+			return ((uint16_t *)gen->save_storage)[(address & 0xFFFF) >> 1];
+		}
 		if (xband_safe_rom_hit(x, address) && !xband_dma_read_active) {
 			// XBAND ROM overlaid on the cart bus; offset = address within
 			// the 512 KB-aligned window (chunk[4]'s mask semantics).
@@ -2964,6 +3054,13 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	// what these buffers look like at the moment mapgame fires.
 	x->safe_ram = calloc(0x10000, 1);
 	x->safe_rom = calloc(0x80000, 1);
+	// chunk[3] AUX decode buffer — alloc'd up front so map[3].buffer is never
+	// NULL while MMAP_AUX_BUFF is set (get_native_pointer would otherwise
+	// return NULL+offset = a wild host pointer). Assigned to map[3].buffer at
+	// the chunk[3] init below; filled by recompute in the game-time
+	// NULL-pointer branch; only consulted for decode when mem_pointers[3] is
+	// NULL. See xband.h.
+	x->midcart_decode = calloc(0x300000, 1);
 
 	// UART/TCP bridge for the daemon. Port comes from (in priority order):
 	//   1. env var XBAND_TCP_PORT  (lets you start multiple BlastEm instances)
@@ -3077,11 +3174,18 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.map[1].read_8 = xband_read_b;
 	info.map[2].mask = 0xFFFF;
 	info.map[2].aux_mask = 0xFFFF;
-	info.map[2].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
+	// MMAP_AUX_BUFF + buffer=cart_space: when mem_pointers[2] is NULL
+	// (game-time overlay/banking), the JIT decodes $200000-$210000 from the
+	// XBAND ROM. NBA Jam parks its safe-ROM window at $200000, so its OS
+	// GameDispatcher ($205C28) runs here — without a decode buffer the JIT
+	// faulted "unmapped execute". cart_space[addr & $FFFF] == the safe-ROM
+	// mapping (addr & $7FFFF) for chunk[2] addresses. Only consulted when the
+	// pointer is NULL; the else/OS branches keep it non-NULL (AUX unused).
+	info.map[2].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL|MMAP_AUX_BUFF;
 	info.map[2].start = 0x200000;
 	info.map[2].end = 0x210000;
 	info.map[2].ptr_index = 2;
-	info.map[2].buffer = NULL;
+	info.map[2].buffer = x->cart_space;
 	info.map[2].write_16 = xband_write_hi_w;
 	info.map[2].write_8 = xband_write_hi_b;
 	info.map[2].read_16 = xband_read_hi_w;
@@ -3090,11 +3194,17 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	// no backing storage needed for most of it on real hardware either.
 	info.map[3].mask = 0xFFFFFF;
 	info.map[3].aux_mask = 0xFFFFFF;
-	info.map[3].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL;
+	// MMAP_AUX_BUFF: when mem_pointers[3] is NULL (game-time overlay/banking),
+	// the JIT decodes instructions from map[3].buffer while runtime reads use
+	// the function path. Needed for games that relocate the SafeRam window
+	// into $210000-$300000 (NBA Jam: $290000) — recompute_mempointers points
+	// buffer at midcart_decode there. NULL until then (harmless; the else/OS
+	// branches keep mem_pointers[3] non-NULL so the AUX buffer is unused).
+	info.map[3].flags = MMAP_READ|MMAP_CODE|MMAP_PTR_IDX|MMAP_FUNC_NULL|MMAP_AUX_BUFF;
 	info.map[3].start = 0x210000;
 	info.map[3].end = 0x300000;
 	info.map[3].ptr_index = 3;
-	info.map[3].buffer = NULL;
+	info.map[3].buffer = x->midcart_decode;  // never NULL (see MMAP_AUX_BUFF note)
 	info.map[3].write_16 = xband_write_w;
 	info.map[3].write_8 = xband_write_b;
 	info.map[3].read_16 = xband_read_w;

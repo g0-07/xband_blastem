@@ -107,6 +107,15 @@ typedef struct {
 	uint16_t *srom_decode;
 	uint32_t  srom_decode_base;      // (window base + 1) the shadow was built for; 0 = never
 
+	// JIT decode shadow for chunk[3] ($210000-$300000) when a game relocates
+	// the FRED SafeRam window there (NBA Jam: $290000, not $3C0000). The JIT
+	// needs a buffer to translate the patch's handler code from; the function
+	// path only serves runtime reads. Composite: game_cart base + XBAND-ROM
+	// over the safe-ROM window + save_storage over the SafeRam window.
+	uint16_t *midcart_decode;
+	uint32_t  midcart_key;           // packed (srb,srab) the shadow was built for; 0 = never
+	uint8_t   midcart_dirty;         // patch code written into the chunk[3] SafeRam window since last rebuild
+
 	// Patch-vector overlays. The FRED patch engine overrides the data bus
 	// when the 68k FETCHES a configured address — the JIT executes the
 	// game directly from the game_cart buffer, so we mirror the override
