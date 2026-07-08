@@ -98,6 +98,14 @@ typedef struct {
 	uint8_t ssf2_banking;            // lock-on has "SEGA SSF" header or >4 MB
 	uint8_t ssf2_banks[8];           // bank per 512 KB window (power-on: identity)
 
+	// JIT instruction-decode shadow for chunk[1] ($10000-$200000) when a
+	// non-standard safe-ROM window (SSF2/Shell: $180000) sits INSIDE the
+	// chunk: game_cart bytes with the XBAND ROM overlaid on the window, so
+	// GameTalk's ROM-resident routine calls decode real code instead of the
+	// game's graphics. Runtime reads stay on the window-aware func path.
+	uint16_t *srom_decode;
+	uint32_t  srom_decode_base;      // (window base + 1) the shadow was built for; 0 = never
+
 	// Patch-vector overlays. The FRED patch engine overrides the data bus
 	// when the 68k FETCHES a configured address — the JIT executes the
 	// game directly from the game_cart buffer, so we mirror the override

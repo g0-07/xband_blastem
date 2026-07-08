@@ -265,6 +265,32 @@ static void xband_recompute_mempointers(genesis_context *gen)
 	if (gen->m68k->options) {
 		memmap_chunk *mm = (memmap_chunk *)gen->m68k->options->gen.memmap;
 		void *want = game_time ? (void *)x->game_cart : (void *)x->cart_space;
+		// Non-standard safe-ROM window INSIDE chunk[1] (SSF2/Shell park it at
+		// $180000): GameTalk handlers `jsr` into XBAND-ROM routines through
+		// the window straight from game context. The decode buffer must serve
+		// ROM bytes there — game_cart alone fed the JIT SSF2's stage graphics
+		// as "code" (exception at $1829xx -> OS vector $201678 -> fatal on
+		// both peers at VS-fight start). Build a shadow: game_cart with the
+		// 512 KB XBAND ROM overlaid on the window. MK2 is untouched (window
+		// at $300000 = static chunk[4] with its own buffer).
+		if (game_time && (x->control & 0x02)) {
+			uint32_t srb = (uint32_t)x->regs[0x74] << 14;
+			if (x->regs[0x74] && srb < 0x200000) {
+				if (!x->srom_decode) {
+					x->srom_decode = calloc(0x200000, 1);
+				}
+				if (x->srom_decode_base != srb + 1) {
+					uint32_t cart_bytes = x->game_cart_mask + 1;
+					uint32_t copy = cart_bytes < 0x200000 ? cart_bytes : 0x200000;
+					memcpy(x->srom_decode, x->game_cart, copy);
+					uint32_t win = 0x200000 - srb < 0x80000 ? 0x200000 - srb : 0x80000;
+					memcpy((uint8_t *)x->srom_decode + srb, x->cart_space, win);
+					x->srom_decode_base = srb + 1;
+					m68k_invalidate_code_range(gen->m68k, 0x10000, 0x200000);
+				}
+				want = x->srom_decode;
+			}
+		}
 		if (mm && mm[1].buffer != want) {
 			mm[1].buffer = want;
 			m68k_invalidate_code_range(gen->m68k, 0x10000, 0x200000);
@@ -1196,6 +1222,15 @@ static void xband_sync_patch_overlays(genesis_context *gen)
 		uint32_t off = x->overlay_off[v];
 		if (x->game_cart[off] != x->overlay_orig[v]) {
 			x->game_cart[off] = x->overlay_orig[v];
+			// Keep the chunk[1] decode shadow (game_cart + safe-ROM overlay)
+			// coherent: the JIT decodes patch words from it, not game_cart.
+			if (x->srom_decode && x->srom_decode_base) {
+				uint32_t a = x->overlay_addr[v] & 0xFFFFFF;
+				if (a >= 0x10000 && a < 0x200000 &&
+				    !(a >= x->srom_decode_base - 1 && a < x->srom_decode_base - 1 + 0x80000)) {
+					x->srom_decode[a >> 1] = x->overlay_orig[v];
+				}
+			}
 			m68k_invalidate_code_range(gen->m68k,
 				x->overlay_addr[v] & ~1u, (x->overlay_addr[v] & ~1u) + 2);
 		}
@@ -1221,6 +1256,13 @@ static void xband_sync_patch_overlays(genesis_context *gen)
 		x->overlay_active[v] = 1;
 		if (x->game_cart[off] != replace) {
 			x->game_cart[off] = replace;
+			if (x->srom_decode && x->srom_decode_base) {
+				uint32_t a = addr & 0xFFFFFF;
+				if (a >= 0x10000 && a < 0x200000 &&
+				    !(a >= x->srom_decode_base - 1 && a < x->srom_decode_base - 1 + 0x80000)) {
+					x->srom_decode[a >> 1] = replace;
+				}
+			}
 			m68k_invalidate_code_range(gen->m68k, addr & ~1u, (addr & ~1u) + 2);
 		}
 	}
