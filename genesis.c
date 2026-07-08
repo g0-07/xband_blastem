@@ -291,6 +291,34 @@ uint16_t read_dma_value(uint32_t address)
 		}
 	}
 	uint16_t v = read_word(address * 2, (void **)genesis->m68k->mem_pointers, &genesis->m68k->options->gen, genesis->m68k);
+	// XBAND diag (XBAND_DMA_TRACE=2): dump the first words each time the DMA
+	// source jumps to a new region in the banked window — lets us diff the
+	// bytes a job actually served between the original cart and the XBAND
+	// lock-on path (corrupt shadow/hit-spark tiles at VRAM $6800+).
+	{
+		static int src_trace = -1;
+		if (src_trace < 0) {
+			const char *e = getenv("XBAND_DMA_TRACE");
+			src_trace = (e && e[0] == '2') ? 1 : 0;
+		}
+		if (src_trace) {
+			static uint32_t last_addr, burst;
+			uint32_t ba = (address * 2) & 0xFFFFFF;
+			if (ba >= 0x380000 && ba < 0x3BC000) {
+				if (ba != last_addr + 2) {
+					burst = 0;
+					fprintf(stderr, "[xband-dmasrc] new burst @$%06X:", ba);
+				}
+				if (burst < 8) {
+					fprintf(stderr, " %04X", v);
+					if (burst == 7) fprintf(stderr, "\n");
+					fflush(stderr);
+				}
+				burst++;
+				last_addr = ba;
+			}
+		}
+	}
 	xband_dma_read_active = 0;
 	return v;
 }

@@ -2132,10 +2132,21 @@ extern uint8_t xband_dma_read_active; // genesis.c: inside a VDP-DMA source read
 // nametables through $3D0000+ (window 7, banks 7/8) from inside the pushed
 // handler — serving the SRAM mirror there fed it garbage maps (the confetti
 // planes; sprites/portraits load elsewhere and stayed clean).
+//
+// The DECODED size is smaller than the programmed window: SSF2's $8A8
+// streamer reads character/effect data through $3C73E0-$3C8xxx at ctl=$16
+// in its main loop and needs CART there (corrupt shadows/hit sparks when
+// served SRAM), while MK2's patch heap at $3C38B2 (a5 vars, errorRecover
+// diagnostics) needs SRAM in the same mode. The only power-of-two size
+// satisfying both is 16 KB: [$3C0000,$3C4000). Clamp the window to that
+// until real-hardware probing pins the exact decode.
 static int xband_fixed_in_ram_window(xband *x, uint32_t address)
 {
 	uint32_t base = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
 	uint32_t bnd  = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+	if (bnd > base + 0x4000) {
+		bnd = base + 0x4000;
+	}
 	uint32_t a = address & 0xFFFFFF;
 	return a >= base && a < bnd;
 }
@@ -2169,6 +2180,19 @@ static uint16_t xband_fixed_read_w(uint32_t address, void *context)
 		// diag: game runs but ctl bit $10 SET -> SRAM served to the game
 		static unsigned n2; if (((++n2) & 0x3FFF) == 1)
 			fprintf(stderr, "[xband-fixed] game-time SRAM reads=%u (last @$%06X ctl=$%02X)\n", n2, address, x->control);
+		// diag: SRAM served ABOVE the installed patch area ($3C0000-$3C3FFF
+		// holds shell code + vars). Reads up here in game time are suspect —
+		// the game streams window-7 data through these bus addresses and
+		// expects CART (corrupt shadow/hit-spark tiles).
+		if ((address & 0xFFFF) >= 0x4000) {
+			static unsigned n5; n5++;
+			if (n5 <= 24 || (n5 & 0x3FF) == 0) {
+				fprintf(stderr, "[xband-fixed] HIGH-SRAM read #%u @$%06X (latch=%d ctl=$%02X lpf=$%06X)\n",
+					n5, address, x->here_latch, x->control,
+					m68k->last_prefetch_address);
+				fflush(stderr);
+			}
+		}
 	}
 	return ((uint16_t *)gen->save_storage)[(address & 0xFFFF) >> 1];
 }

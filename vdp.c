@@ -3745,6 +3745,31 @@ int vdp_control_port_write(vdp_context * context, uint16_t value)
 				//printf("DMA start (length: %X) at cycle %d, frame: %d, vcounter: %d, hslot: %d\n", (context->regs[REG_DMALEN_H] << 8) | context->regs[REG_DMALEN_L], context->cycles, context->frame, context->vcounter, context->hslot);
 				if (!(context->regs[REG_DMASRC_H] & 0x80)) {
 					//printf("DMA Address: %X, New CD: %X, Source: %X, Length: %X\n", context->address, context->cd, (context->regs[REG_DMASRC_H] << 17) | (context->regs[REG_DMASRC_M] << 9) | (context->regs[REG_DMASRC_L] << 1), context->regs[REG_DMALEN_H] << 8 | context->regs[REG_DMALEN_L]);
+					// XBAND diag (XBAND_DMA_TRACE=2): log 68K->VDP DMA jobs
+					// aimed at the sprite-effect tile region / CRAM, with
+					// source address — identifies the feed path of corrupted
+					// shadow/hit-spark tiles (VRAM $6800-$7FFF).
+					{
+						static int dma_job_trace = -1;
+						if (dma_job_trace < 0) {
+							const char *e = getenv("XBAND_DMA_TRACE");
+							dma_job_trace = (e && e[0] == '2') ? 1 : 0;
+						}
+						if (dma_job_trace) {
+							uint32_t src = ((context->regs[REG_DMASRC_H] << 17) |
+							                (context->regs[REG_DMASRC_M] << 9) |
+							                (context->regs[REG_DMASRC_L] << 1)) & 0xFFFFFF;
+							uint32_t len = ((context->regs[REG_DMALEN_H] << 8) |
+							                context->regs[REG_DMALEN_L]) * 2;
+							uint8_t cd = context->cd & 0xF;
+							uint32_t dst = context->address;
+							if ((cd == 1 && dst >= 0x6000 && dst < 0x8200) || cd == 3) {
+								fprintf(stderr, "[xband-dmajob] %s dst=$%04X src=$%06X len=%u\n",
+									cd == 3 ? "CRAM" : "VRAM", dst, src, len);
+								fflush(stderr);
+							}
+						}
+					}
 					//68K -> VDP DMA takes a few slots to actually start reading even though it acquires the bus immediately
 					//logic analyzer captures made it seem like the proper value is 4 slots, but that seems to cause trouble with the Nemesis' FIFO Wait State test
 					//only captures are from a direct color DMA demo which will generally start DMA at a very specific point in display so other values are plausible
