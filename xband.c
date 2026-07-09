@@ -1190,6 +1190,13 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 			uint8_t *slot = &((uint8_t *)gen->save_storage)[(address & 0xFFFF) ^ 1];
 			uint8_t old = *slot;
 			*slot = value;
+			// $78 VBL-vector forensics: who writes it, with what, in which view
+			if ((address & 0xFFFC) == 0x78) {
+				fprintf(stderr, "[xband-w78] b @$%02X <- $%02X (lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d)\n",
+					(unsigned)(address & 0xFF), value, m68k->last_prefetch_address,
+					x->kill, x->control, x->here_latch, x->view_here);
+				fflush(stderr);
+			}
 			xband_trace_dtab_write(x, m68k, address, value, 1);
 			if (old != value && xband_code_flagged(m68k, address)) {
 				static int collision_logged;
@@ -1210,6 +1217,15 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 		// not writable (no SRAM mapper at this addr) are bus-dropped. The
 		// "Unhandled" spam is noise — kHereAssert path or post-XBAND-OS
 		// writes to game-cart-ROM addresses are normal.
+		if (address < 0x200) {
+			// $78 forensics: a dropped ZERO-PAGE write is never noise — the
+			// patch's SET78/vector installs land here when the gate
+			// conditions miss. Log which gate state ate it.
+			fprintf(stderr, "[xband-w78] DROP b @$%03X <- $%02X (lpf=$%06X kill=$%02X ctl=$%02X enblH=$%02X latch=%d view=%d)\n",
+				address, value, m68k->last_prefetch_address, x->kill,
+				x->control, x->regs[KENBLH_OFF], x->here_latch, x->view_here);
+			fflush(stderr);
+		}
 		xband_trace_dtab_write(x, m68k, address, value, 0);
 	}
 	return context;
@@ -1254,6 +1270,13 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 		{
 			uint8_t *lo = &((uint8_t *)gen->save_storage)[address & 0xFFFE];
 			uint8_t *hi = &((uint8_t *)gen->save_storage)[(address & 0xFFFE) | 1];
+			// $78 VBL-vector forensics (word lane) — see byte variant
+			if ((address & 0xFFFC) == 0x78) {
+				fprintf(stderr, "[xband-w78] w @$%02X <- $%04X (lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d)\n",
+					(unsigned)(address & 0xFF), value, m68k->last_prefetch_address,
+					x->kill, x->control, x->here_latch, x->view_here);
+				fflush(stderr);
+			}
 			uint8_t oldlo = *lo, oldhi = *hi;
 			*lo = value;
 			*hi = value >> 8;
@@ -1272,6 +1295,13 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 		return context;
 	}
 	// Silently drop (see byte variant for rationale).
+	if (address < 0x200) {
+		// $78 forensics (word lane) — see byte variant.
+		fprintf(stderr, "[xband-w78] DROP w @$%03X <- $%04X (lpf=$%06X kill=$%02X ctl=$%02X enblH=$%02X latch=%d view=%d)\n",
+			address, value, m68k->last_prefetch_address, x->kill,
+			x->control, x->regs[KENBLH_OFF], x->here_latch, x->view_here);
+		fflush(stderr);
+	}
 	xband_trace_dtab_write(x, m68k, address, value, 0);
 	return context;
 }
