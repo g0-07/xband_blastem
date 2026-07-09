@@ -947,6 +947,21 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 				gen->m68k ? gen->m68k->last_prefetch_address : 0);
 			fflush(stderr);
 		}
+		// A7 corruption bracketing (Sensi sync->game handoff freeze:
+		// A7=$DFFFFE = $FFFFFE - $200000 = SP minus romOffset at the final
+		// magicAddr RTE). Log every map flip where the stack pointer is
+		// OUTSIDE work RAM — the first such line brackets the corrupting
+		// code path between two flips.
+		if (gen->m68k && (gen->m68k->aregs[7] & 0xFF0000) != 0xFF0000) {
+			static int a7_log = 0;
+			if (a7_log < 40) {
+				a7_log++;
+				fprintf(stderr, "[xband-a7] SP OUTSIDE WORK RAM at map flip: A7=$%08X (%s, lpf=$%06X kill=$%02X ctl=$%02X view=%d)\n",
+					gen->m68k->aregs[7], why,
+					gen->m68k->last_prefetch_address, x->kill, x->control, x->view_here);
+				fflush(stderr);
+			}
+		}
 	}
 	if (!status_changed && !view_changed) {
 		return; // pure depth bookkeeping
@@ -2879,6 +2894,19 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 						fflush(stderr);
 					}
 					#undef TW
+				} else if (zgen->work_ram) {
+					// A7 OUTSIDE work RAM at the magicAddr RTE - this was exactly
+					// the silent case in the Sensi handoff freeze (A7=$DFFFFE =
+					// SP - $200000 romOffset). Always log with context.
+					m68k_context *bm = zgen->m68k;
+					static int badlog = 0;
+					if (badlog < 20) {
+						badlog++;
+						fprintf(stderr, "[xband-magic] RTE with BAD A7=$%08X (lpf=$%06X a0=$%08X a5=$%08X a6=$%08X d0=$%08X)\n",
+							bm->aregs[7], bm->last_prefetch_address,
+							bm->aregs[0], bm->aregs[5], bm->aregs[6], bm->dregs[0]);
+						fflush(stderr);
+					}
 				}
 			}
 			zgen->m68k->last_prefetch_address = 0x3C0000 | zaddr;
