@@ -515,6 +515,7 @@ void xband_uart_write_control1(xband_uart *u, uint8_t value)
 		}
 		u->gt_mode = 0;
 		u->ae_run = 0;
+		xband_sync_gt_reset(); // re-arm the tunnel ready gate for a rematch
 	}
 	if (trace_active())
 		fprintf(stderr, "[xband-trace] @%.3fs MSTATUS1 <- %02x\n", mono_now(), value);

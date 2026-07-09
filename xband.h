@@ -93,6 +93,16 @@ typedef struct {
 	uint32_t  game_cart_size;
 	uint32_t  game_cart_mask;        // size - 1, cached
 
+	// Lock-on cart's OWN battery SRAM (header 'RA' at $1B0; odd-byte flavor).
+	// On real hardware the FRED passes game-view accesses in this window
+	// through to the cart's SRAM chip (CSCART_) — e.g. Sensible Soccer saves
+	// its league state at $200001-$203FFF odd. Without this the reads served
+	// ROM-mirror garbage and the writes fell into the latch-gated drop path.
+	// One byte per odd address, indexed ((addr - game_sram_base) >> 1).
+	uint8_t  *game_sram;
+	uint32_t  game_sram_base;        // window base (even), e.g. $200000
+	uint32_t  game_sram_end;         // inclusive last address, e.g. $203FFF
+
 	// Sega-SSF banking of the lock-on cart (SSF2 is 5 MB > the 4 MB bus
 	// window). The cart's own mapper listens on !TIME ($A130Fx) regardless of
 	// FRED state: window 0 ($0-$7FFFF) is fixed, regs $F3/$F5/../$FF pick the

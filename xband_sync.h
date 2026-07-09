@@ -59,6 +59,12 @@ void xband_sync_queue_tx(unsigned char b);
  * barrier point falls inside the spin. */
 void xband_sync_drain_pending(void);
 void xband_sync_release_pending(void);
+/* Re-arm the GameTalk ready gate (called when the firmware clears gt_mode
+ * via kMresetModem): peer tunnel payloads are DISCARDED until the local
+ * firmware queues its own first GameTalk TX byte, so a staggered peer's
+ * EstablishSynch preamble cannot extend the local ServerTalk-teardown
+ * drain forever. */
+void xband_sync_gt_reset(void);
 
 #ifdef __cplusplus
 }

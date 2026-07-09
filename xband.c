@@ -369,7 +369,13 @@ static void xband_recompute_mempointers(genesis_context *gen)
 		} else {
 			gen->m68k->mem_pointers[0] = x->game_cart;             // $200..$10000
 			gen->m68k->mem_pointers[1] = x->game_cart;             // $10000..$200000
-			gen->m68k->mem_pointers[2] = x->game_cart + 0x100000;  // $200000..$210000 (mask $FFFF)
+			// chunk[2] ($200000..$210000): when the lock-on cart declares its
+			// own battery SRAM there (Sensible Soccer: $200001-$203FFF odd),
+			// the window must take the FUNC path so xband_read_w/write_b can
+			// route it to game_sram — a flat pointer would serve ROM-mirror
+			// bytes and eat the writes.
+			gen->m68k->mem_pointers[2] = x->game_sram ? NULL
+				: x->game_cart + 0x100000;                        // (mask $FFFF)
 			gen->m68k->mem_pointers[3] = x->game_cart;             // $210000..$300000 + $380000..$3BC000
 		}
 	} else if (x->control & BIT_ROM_HI) {
@@ -1122,6 +1128,16 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 		}
 		return context;
 	}
+	// Lock-on cart's own battery SRAM (see xband.h game_sram): game-view
+	// writes land on the cart's SRAM chip instead of the latch-gated drop
+	// path. Odd bytes only — the even lane has no chip select.
+	if (x->game_sram && !x->view_here &&
+	    address >= x->game_sram_base && address <= x->game_sram_end) {
+		if (address & 1) {
+			x->game_sram[(address - x->game_sram_base) >> 1] = value;
+		}
+		return context;
+	}
 	if (address >= 0x180 && address <= 0x183) {
 		// kKillHereSoft / kCtlRegSoft — RAM-side alias of the kill/ctl
 		// register pair, same byte-lane semantics as $3BFE00-03: ODD byte
@@ -1217,6 +1233,13 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 			ss[off >> 1] = value;
 			if (xband_code_flagged(m68k, address)) { m68k_handle_code_write(address, m68k); x->midcart_dirty = 1; }
 		}
+		return context;
+	}
+	// Lock-on cart's own battery SRAM — word write: low byte lands on the
+	// odd (SRAM) lane, high byte has no chip select. See byte variant.
+	if (x->game_sram && !x->view_here &&
+	    address >= x->game_sram_base && address <= x->game_sram_end) {
+		x->game_sram[(address - x->game_sram_base) >> 1] = value & 0xFF;
 		return context;
 	}
 	if (address >= 0x180 && address <= 0x183) {
@@ -1518,11 +1541,32 @@ static uint16_t xband_patch_data(xband *x, genesis_context *gen, int vec)
 	return ((uint16_t *)gen->save_storage)[word_idx];
 }
 
+// Live-context handle for the periodic exec-state heartbeat (below). Cached
+// on every FUNC-path read — one store, no branch cost worth mentioning.
+static m68k_context *xband_dbg_m68k;
+
+// Called from the xband_sync heartbeat: one line every ~5 s showing WHERE
+// the 68k is executing (last prefetch) and the FRED mode bits. This is the
+// cheap way to identify silent spin loops (no trace events, JIT static) —
+// e.g. the post-EstablishSynch black-screen hang.
+void xband_dump_exec_state(void)
+{
+	m68k_context *m68k = xband_dbg_m68k;
+	if (!m68k) return;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	fprintf(stderr, "[xband-exec] lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d depth=%d\n",
+		m68k->last_prefetch_address, x->kill, x->control,
+		x->here_latch, x->view_here, x->here_depth);
+	fflush(stderr);
+}
+
 static uint16_t xband_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
+	xband_dbg_m68k = m68k;
 	// FRED patch engine runs on every cart read regardless of mode. When
 	// any vector matches the FRED chip overrides the data bus with the
 	// 16-bit word from work_ram[(vtable<<4)+vec] — typically a TRAP opcode
@@ -1531,6 +1575,13 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	int vec = xband_patch_lookup(x, address);
 	if (vec >= 0) {
 		return xband_patch_data(x, gen, vec);
+	}
+	// Lock-on cart's own battery SRAM (see xband.h game_sram): game-view
+	// reads in the declared window come from the cart's SRAM chip. Odd-byte
+	// chip drives D0-D7 only; the even lane floats — serve $FF (open bus).
+	if (x->game_sram && !x->view_here &&
+	    address >= x->game_sram_base && address <= x->game_sram_end) {
+		return 0xFF00 | x->game_sram[(address - x->game_sram_base) >> 1];
 	}
 	if (address < 0x200) {
 		// transAddr/magicAddr access (FRED regs $38/$39/$3A, same encoding
@@ -3153,17 +3204,63 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	if (lock_on && lock_on_size >= 0x200) {
 		uint32_t gs = nearest_pow2(lock_on_size);
 		if (gs < lock_on_size) gs = lock_on_size;
+		// The flat game-time mem_pointers (xband_recompute_mempointers else
+		// branch) index game_cart with 1:1 byte offsets up into the $200000-
+		// $3BC000 window — e.g. mem_pointers[2] = game_cart + 0x100000 words
+		// (= byte $200000). That assumes game_cart backs at least the 4 MB
+		// bus window. Big carts satisfy it (MK2 3 MB->pow2 4 MB; SSF2 5 MB
+		// takes the banking path). SMALL carts (Sensible Soccer 512 KB, other
+		// <4 MB titles) would leave those pointers dangling PAST the buffer,
+		// so a game-time read of e.g. $200001 dereferences an unmapped native
+		// page -> JIT ACCESS_VIOLATION (observed post-EstablishSync, both
+		// peers, deterministic). Real hardware mirrors a small cart across the
+		// bus; do the same: pad the ROM to its pow2 size with 0xFF exactly as
+		// before, then REPEAT that pow2 block up to 4 MB. game_cart_mask
+		// widens to gs-1, but because the mirror period is the OLD pow2 size,
+		// every masked read yields the identical byte it did with the smaller
+		// mask — games on the function path (NBA Jam/NHL/RR3 SafeRam windows)
+		// see no change.
+		uint32_t gs_pow2 = gs;
+		if (gs < 0x400000) { gs = 0x400000; }
 		x->game_cart = malloc(gs);
 		if (x->game_cart) {
 			memcpy(x->game_cart, lock_on, lock_on_size);
-			if (gs > lock_on_size) {
-				memset((uint8_t *)x->game_cart + lock_on_size, 0xFF, gs - lock_on_size);
+			if (gs_pow2 > lock_on_size) {
+				memset((uint8_t *)x->game_cart + lock_on_size, 0xFF, gs_pow2 - lock_on_size);
+			}
+			for (uint32_t o = gs_pow2; o < gs; o += gs_pow2) {
+				memcpy((uint8_t *)x->game_cart + o, x->game_cart, gs_pow2);
 			}
 			x->game_cart_size = gs;
 			x->game_cart_mask = gs - 1;
 			byteswap_rom(gs, x->game_cart);
 			fprintf(stderr, "[xband] game cart loaded: %u bytes (pow2 %u)\n",
 			        lock_on_size, gs);
+			// Lock-on cart's own battery SRAM: Genesis header 'RA' magic at
+			// $1B0 (checked on RAW bytes, before byteswap), $1B2 bit3 set =
+			// odd-byte flavor ($F8), start long at $1B4, end long at $1B8.
+			// Sensible Soccer (E): $200001-$203FFF odd. Real FRED passes
+			// these accesses through to the cart's SRAM chip; we back them
+			// with a dedicated buffer (0xFF-filled = fresh battery, the game
+			// initializes it itself). In-memory only for now (no persist).
+			{
+				const uint8_t *raw = (const uint8_t *)lock_on;
+				if (lock_on_size >= 0x1BC && raw[0x1B0] == 'R' && raw[0x1B1] == 'A') {
+					uint32_t sa = (raw[0x1B4] << 24) | (raw[0x1B5] << 16) | (raw[0x1B6] << 8) | raw[0x1B7];
+					uint32_t se = (raw[0x1B8] << 24) | (raw[0x1B9] << 16) | (raw[0x1BA] << 8) | raw[0x1BB];
+					if ((raw[0x1B2] & 0x18) == 0x18 && sa >= 0x200000 && se > sa && se <= 0x210000) {
+						x->game_sram_base = sa & ~1u;
+						x->game_sram_end = se;
+						uint32_t n = ((se - x->game_sram_base) >> 1) + 1;
+						x->game_sram = malloc(n);
+						if (x->game_sram) {
+							memset(x->game_sram, 0xFF, n);
+							fprintf(stderr, "[xband] lock-on cart SRAM: $%06X-$%06X odd (%u bytes)\n",
+								sa, se, n);
+						}
+					}
+				}
+			}
 			// Sega-SSF banked cart (SSF2 is 5 MB): standard header at +$100
 			// (checked on the RAW bytes, before byteswap) or any dump larger
 			// than the 4 MB bus window. Power-on state: identity banks.

@@ -249,6 +249,39 @@ int xband_sync_link_up(void)
 
 static unsigned g_pending_armed;
 
+// READY GATE — real-modem carrier semantics for staggered peers. When the
+// two boxes leave ServerTalk at different times (dialogs, patch streaming,
+// input-focus stagger), the early box's EstablishSynch 0xFF preamble arrives
+// while the late box is still in _PUTearDownServerTalk's drain-wait. That
+// drain extends its stopTime on EVERY incoming byte (the reason the daemon
+// has its 3 s holdoff), so the preamble keeps the late box in teardown
+// FOREVER: it never answers, the early box's connect phase times out
+// (~10 s), reboots to the OS ("don't pull the phone line") — and only THEN
+// does the late box's drain see silence and proceed, into a dead peer.
+// Observed: Sensi 2-instance, box B rx-pops≈arrival with tx-pushes=0 for
+// 19 s, box A kMresetModem-reboot at +10 s.
+//
+// On real hardware no data flows before BOTH modems have trained carrier —
+// the master sits in PUCheckAnswer, not in EstablishSynch, until the slave
+// answers the ring. Emulate that here: DISCARD tunnel payloads until the
+// local firmware has queued its own first GameTalk TX byte (= teardown
+// finished, box entered its connect phase). The dropped bytes are pure
+// state-0 preamble filler — the peer keeps emitting 0xFF until it SEES our
+// 0xFF, so nothing stateful is lost. Re-armed on firmware reset (gt_mode
+// clear) so a rematch gets the same protection.
+static unsigned g_gt_tx_seen;
+static uint64_t g_gate_dropped;
+
+void xband_sync_gt_reset(void)
+{
+	if (g_gt_tx_seen || g_gate_dropped) {
+		fprintf(stderr, "[xband-sync] ready-gate re-armed (firmware reset; %llu preamble bytes had been gated)\n",
+			(unsigned long long)g_gate_dropped);
+	}
+	g_gt_tx_seen = 0;
+	g_gate_dropped = 0;
+}
+
 void xband_sync_release_pending(void)
 {
 	g_pending_armed = 1;
@@ -272,6 +305,11 @@ void xband_sync_drain_pending(void)
 
 void xband_sync_queue_tx(unsigned char b)
 {
+	if (!g_gt_tx_seen) {
+		g_gt_tx_seen = 1;
+		fprintf(stderr, "[xband-sync] ready-gate OPEN (first local GameTalk TX; %llu peer preamble bytes were gated)\n",
+			(unsigned long long)g_gate_dropped);
+	}
 	if (g_txq_n < sizeof g_txq) {
 		g_txq[g_txq_n++] = b;
 	}
@@ -397,6 +435,15 @@ void xband_sync_tick(void)
 	// firmware's own poll, independent of the render line. The +1 barrier
 	// park also keeps the measured latency at 2 frames so the firmware's
 	// holdoff always has a full frame of slack.
+	if (!g_gt_tx_seen) {
+		// READY GATE closed (see above): the local firmware has not entered
+		// its own GameTalk phase yet — it is still tearing down ServerTalk,
+		// and delivering the peer's preamble would extend the teardown
+		// drain forever. Discard; the peer's state machine keeps emitting
+		// preamble until it sees OUR first byte, so nothing is lost.
+		g_gate_dropped += payload_n;
+		payload_n = 0;
+	}
 	if (g_pending_n) {
 		// previous barrier's payload not yet drained by a read (firmware
 		// did not run a VBL handler this frame) — force-flush it now so
@@ -414,6 +461,8 @@ void xband_sync_tick(void)
 	double now = xs_mono_now();
 	if (g_last_log_due == 0.0) g_last_log_due = now + 5.0;
 	if (now >= g_last_log_due) {
+		extern void xband_dump_exec_state(void);
+		xband_dump_exec_state();
 		fprintf(stderr, "[xband-sync] frame %llu, peer=%u (delta=%d) tunnel tx=%llu rx=%llu\n",
 			(unsigned long long)g_frame_count, (unsigned)in,
 			(int)((int8_t)((int)(g_frame_count & 0xFF) - (int)in)),
