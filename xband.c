@@ -2568,6 +2568,19 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	// JIT code-write bookkeeping must hit the same alias the translation used.
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
 	uint16_t *ss = (uint16_t *)gen->save_storage;
+	// Shell error forensics: the patch's reportError stashes the error code
+	// via `move (a7)+,errorType(a5)` at listing offset ~$0694 (v13). Any
+	// fixed-window write issued from that instruction range IS the shell
+	// error code (ErrorList: 1=lostSync 2=sequence $10/$11=masterSync
+	// $12-$14=slaveSync $15=spread; also kGameTimeoutError etc.).
+	{
+		uint32_t elpf = m68k->last_prefetch_address & 0xFFFFFF;
+		if (elpf >= 0x3C0680 && elpf <= 0x3C06C0) {
+			fprintf(stderr, "[xband-err] reportError code <- $%04X (@$%06X lpf=$%06X)\n",
+				value, lo, elpf);
+			fflush(stderr);
+		}
+	}
 	xband_trace_dtab_write(x, m68k, lo, value, 1);
 	if (ss[(lo & 0xFFFF) >> 1] != value) {
 		ss[(lo & 0xFFFF) >> 1] = value;
