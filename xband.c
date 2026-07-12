@@ -2605,6 +2605,20 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 	}
 	uint32_t lo = 0x3C0000 | (address & 0xFFFF);
 	uint8_t *ss = (uint8_t *)gen->save_storage;
+	// syncOTron frame-delta forensics: `move.b d0,gameHoldoff(a5)` at v16
+	// listing $0A68 stores the frame delta (his frame*2 - my frame*2) right
+	// before the spreadError check `cmp.b #maxFrameSpread*2,d0` ($0A6C).
+	// delta > 16 => spreadError => resync loop. Logging the value tells
+	// getinsync-stagger (large, ~constant delta) apart from VCnt-drift
+	// (delta oscillates / creeps).
+	{
+		uint32_t elpf = m68k->last_prefetch_address & 0xFFFFFF;
+		if (elpf >= 0x3C0A60 && elpf <= 0x3C0A70) {
+			fprintf(stderr, "[xband-spread] syncOTron frame-delta=%d (thresh=%d; >thresh=spreadError->resync) lpf=$%06X\n",
+				(int)(int8_t)value, 16, elpf);
+			fflush(stderr);
+		}
+	}
 	xband_trace_dtab_write(x, m68k, lo, value, 1);
 	if (ss[(lo & 0xFFFF) ^ 1] != value) {
 		ss[(lo & 0xFFFF) ^ 1] = value;
