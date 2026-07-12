@@ -1627,12 +1627,25 @@ static void xband_sync_bp_handler(m68k_context *ctx, uint32_t pc)
 	case 0x3C0CD4: name = "M:waitSlew(lock)";  break;
 	case 0x3C0CE6: name = "S:waitMsg(echo)";   break;
 	case 0x3C0D00: name = "S:sendEcho";        break;
+	case 0x300C0C: name = "ROM:syncMaster";    break;
+	case 0x300CE0: name = "ROM:syncSlave";     break;
+	case 0x300B0C: name = "ROM:errorRecover";  break;
+	case 0x300D6A: name = "ROM:gotoRun";       break;
+	case 0x300CDC: name = "ROM:SYNC-ERROR";    break;
 	}
 	// current_cycle = monotonic m68k master-clock tick -> shows the exact
 	// order/timing of the master vs slave handshake across both boxes.
-	fprintf(stderr, "[xband-bp] %-18s @$%06X cyc=%llu d0=%08X d1=%08X d2=%08X a5=%08X a7=%08X\n",
+	// Stack dump (top longwords) reveals the CALL CHAIN — who reached this
+	// milestone — resolving why syncMaster/syncSlave breakpoints don't fire
+	// while spreadCheck/gotoRun do (the real control flow vs the listing).
+	extern uint32_t m68k_read_long(uint32_t address, void *context);
+	uint32_t a7 = ctx->aregs[7];
+	uint32_t s0 = m68k_read_long(a7, ctx);
+	uint32_t s1 = m68k_read_long(a7 + 4, ctx);
+	uint32_t s2 = m68k_read_long(a7 + 8, ctx);
+	fprintf(stderr, "[xband-bp] %-18s @$%06X cyc=%llu d0=%08X d1=%08X a5=%08X a7=%06X  stack: %08X %08X %08X\n",
 		name, pc, (unsigned long long)ctx->current_cycle,
-		ctx->dregs[0], ctx->dregs[1], ctx->dregs[2], ctx->aregs[5], ctx->aregs[7]);
+		ctx->dregs[0], ctx->dregs[1], ctx->aregs[5], a7 & 0xFFFFFF, s0, s1, s2);
 	fflush(stderr);
 }
 
@@ -1661,6 +1674,14 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			insert_breakpoint(m68k, 0x3C0CD4, xband_sync_bp_handler); // master: waitForSlew (post-lock)
 			insert_breakpoint(m68k, 0x3C0CE6, xband_sync_bp_handler); // slave: waitForMessage(echo)
 			insert_breakpoint(m68k, 0x3C0D00, xband_sync_bp_handler); // slave: send echo
+			// ALSO try myrombase ($300000) — the sync routines may run from
+			// the safe-ROM copy, not the $3C0000 RAM window. Whichever base
+			// fires tells us where the syncOTron actually executes.
+			insert_breakpoint(m68k, 0x300C0C, xband_sync_bp_handler); // syncMaster @ROM
+			insert_breakpoint(m68k, 0x300CE0, xband_sync_bp_handler); // syncSlave @ROM
+			insert_breakpoint(m68k, 0x300B0C, xband_sync_bp_handler); // errorRecover @ROM
+			insert_breakpoint(m68k, 0x300D6A, xband_sync_bp_handler); // gotoRun @ROM
+			insert_breakpoint(m68k, 0x300CDC, xband_sync_bp_handler); // sync error @ROM
 			// Force re-translation of the fixed window so blocks already
 			// translated before this arm point pick up the breakpoints
 			// (line 1062 applies them only at (re)translation). Without
