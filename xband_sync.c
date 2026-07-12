@@ -387,6 +387,10 @@ void xband_sync_tick(void)
 	if (g_mode == XS_MODE_OFF) return;
 
 	// Establish peer connection lazily so neither side stalls startup.
+	// (A boot-time HOLD-until-connect was tried to game-frame-align the two
+	// boxes; it did NOT fix the oscillating phase desync — the OS-navigation
+	// stagger re-introduces the offset after boot, so boot alignment alone
+	// is insufficient. Reverted; see xband_docs/sensi_patch.md §16-17.)
 	if (g_peer == XS_INVALID) {
 		if (g_mode == XS_MODE_LISTEN) xs_try_accept();
 		else if (g_mode == XS_MODE_DIAL) xs_try_dial();
