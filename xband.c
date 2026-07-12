@@ -1606,12 +1606,70 @@ void xband_dump_exec_state(void)
 	fflush(stderr);
 }
 
+// syncOTron breakpoint handler (XBAND_SYNC_BP=1). Fires reliably on every
+// execution of the registered fixed-window syncOTron milestones — the JIT
+// re-applies the breakpoint on every (re)translation (m68k_core.c:1062), so
+// unlike the guessed FUNC-path traces this cannot miss. Logs the m68k state
+// so the exact path each box takes (master/slave/error/success) + the frame
+// delta (d0 at the spreadError check) are visible. v16 listing offsets.
+static void xband_sync_bp_handler(m68k_context *ctx, uint32_t pc)
+{
+	const char *name = "?";
+	switch (pc) {
+	case 0x3C0C0C: name = "syncMaster-ENTER";  break;
+	case 0x3C0CE0: name = "syncSlave-ENTER";   break;
+	case 0x3C0CDC: name = "SYNC-ERROR";        break;
+	case 0x3C0D6A: name = "gotoRun-SUCCESS";   break;
+	case 0x3C0B0C: name = "errorRecover";      break;
+	case 0x3C0A6C: name = "spreadCheck";       break;
+	case 0x3C0C94: name = "M:waitSlaveEcho2";  break;
+	case 0x3C0CD0: name = "M:sendSyncLock";    break;
+	case 0x3C0CD4: name = "M:waitSlew(lock)";  break;
+	case 0x3C0CE6: name = "S:waitMsg(echo)";   break;
+	case 0x3C0D00: name = "S:sendEcho";        break;
+	}
+	// current_cycle = monotonic m68k master-clock tick -> shows the exact
+	// order/timing of the master vs slave handshake across both boxes.
+	fprintf(stderr, "[xband-bp] %-18s @$%06X cyc=%llu d0=%08X d1=%08X d2=%08X a5=%08X a7=%08X\n",
+		name, pc, (unsigned long long)ctx->current_cycle,
+		ctx->dregs[0], ctx->dregs[1], ctx->dregs[2], ctx->aregs[5], ctx->aregs[7]);
+	fflush(stderr);
+}
+
 static uint16_t xband_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	xband_dbg_m68k = m68k;
+	// Arm syncOTron breakpoints once (XBAND_SYNC_BP=1). Done here (not at
+	// init) because we need the live m68k_context and the fixed-window
+	// addresses only matter once the patch is running.
+	{
+		static int bp_armed = -1;
+		if (bp_armed < 0) { const char *e = getenv("XBAND_SYNC_BP"); bp_armed = (e && *e && *e != '0') ? 0 : 1; }
+		if (bp_armed == 0) {
+			bp_armed = 1;
+			insert_breakpoint(m68k, 0x3C0C0C, xband_sync_bp_handler); // syncMaster
+			insert_breakpoint(m68k, 0x3C0CE0, xband_sync_bp_handler); // syncSlave
+			insert_breakpoint(m68k, 0x3C0CDC, xband_sync_bp_handler); // all sync errors
+			insert_breakpoint(m68k, 0x3C0D6A, xband_sync_bp_handler); // gotoRun (success)
+			insert_breakpoint(m68k, 0x3C0B0C, xband_sync_bp_handler); // errorRecover
+			insert_breakpoint(m68k, 0x3C0A6C, xband_sync_bp_handler); // spreadError check (d0=delta)
+			insert_breakpoint(m68k, 0x3C0C94, xband_sync_bp_handler); // master: waitForSlaveEcho2 (pre-syncLock)
+			insert_breakpoint(m68k, 0x3C0CD0, xband_sync_bp_handler); // master: send syncLock
+			insert_breakpoint(m68k, 0x3C0CD4, xband_sync_bp_handler); // master: waitForSlew (post-lock)
+			insert_breakpoint(m68k, 0x3C0CE6, xband_sync_bp_handler); // slave: waitForMessage(echo)
+			insert_breakpoint(m68k, 0x3C0D00, xband_sync_bp_handler); // slave: send echo
+			// Force re-translation of the fixed window so blocks already
+			// translated before this arm point pick up the breakpoints
+			// (line 1062 applies them only at (re)translation). Without
+			// this, only blocks that happen to re-translate later fire.
+			m68k_invalidate_code_range(m68k, 0x3C0000, 0x3C4000);
+			fprintf(stderr, "[xband-bp] syncOTron breakpoints armed + fixed window invalidated\n");
+			fflush(stderr);
+		}
+	}
 	// FRED patch engine runs on every cart read regardless of mode. When
 	// any vector matches the FRED chip overrides the data bus with the
 	// 16-bit word from work_ram[(vtable<<4)+vec] — typically a TRAP opcode
