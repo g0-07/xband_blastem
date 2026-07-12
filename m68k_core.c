@@ -1062,7 +1062,35 @@ static void translate_m68k(m68k_context *context, m68kinst * inst)
 	if ((bp = find_breakpoint(context, inst->address))) {
 		m68k_breakpoint_patch(context, inst->address, bp, start);
 	}
-	
+
+	// XBAND syncOTron execution trace (XBAND_XLATE_TRACE=1): log each UNIQUE
+	// m68k address in the fixed-window sync-code range that actually gets
+	// translated (= executed). Resolves the breakpoint incoherence — shows
+	// definitively whether syncMaster/syncSlave/errorRecover ever run.
+	{
+		static int xt = -1;
+		if (xt < 0) { const char *e = getenv("XBAND_XLATE_TRACE"); xt = (e && *e && *e != '0') ? 1 : 0; }
+		if (xt) {
+			uint32_t a = inst->address;
+			// doGameVBL trampoline region ($3C1300-$3C1400) + the game's own
+			// VBL handler ($26C4) + run-vbl ($3C0D8C..). If the game VBL
+			// ($26C4) never executes in Run mode, the doGameVBL trampoline is
+			// broken -> logo hangs, display not updated (the white lines).
+			int hit = ((a & 0xFFF000) == 0x3C0000 && (a & 0xFFF) >= 0x0A00 && (a & 0xFFF) < 0x1400)
+			       || (a >= 0x0026B0 && a < 0x002710);
+			if (hit) {
+				static uint32_t seen[2048]; static int nseen;
+				int found = 0;
+				for (int i = 0; i < nseen; i++) if (seen[i] == a) { found = 1; break; }
+				if (!found && nseen < 2048) {
+					seen[nseen++] = a;
+					fprintf(stderr, "[xband-xlate] $%06X executed\n", a);
+					fflush(stderr);
+				}
+			}
+		}
+	}
+
 	//log_address(&opts->gen, inst->address, "M68K: %X @ %d\n");
 	if (
 		(inst->src.addr_mode > MODE_AREG && inst->src.addr_mode < MODE_IMMEDIATE)

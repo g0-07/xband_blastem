@@ -1600,9 +1600,13 @@ void xband_dump_exec_state(void)
 	if (!m68k) return;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
-	fprintf(stderr, "[xband-exec] lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d depth=%d\n",
+	// status = SR high byte: bits 0-2 = interrupt mask (>=6 masks the VBL),
+	// bit 5 = supervisor. If the mainline runs with imask>=6 in Run mode,
+	// the VBL never fires -> runVBL never runs -> game hangs at the logo.
+	fprintf(stderr, "[xband-exec] lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d depth=%d  SR-hi=$%02X imask=%d\n",
 		m68k->last_prefetch_address, x->kill, x->control,
-		x->here_latch, x->view_here, x->here_depth);
+		x->here_latch, x->view_here, x->here_depth,
+		m68k->status, m68k->status & 7);
 	fflush(stderr);
 }
 
@@ -1649,12 +1653,18 @@ static void xband_sync_bp_handler(m68k_context *ctx, uint32_t pc)
 	fflush(stderr);
 }
 
+// Set while a RAW game runs under XBAND GameTalk (view=0, gt_mode, peer up):
+// tells genesis.c to let the level-6 VBL through even at imask==6, breaking
+// the raw-game VBL-mask deadlock (Sensi hangs at the logo otherwise).
+uint8_t xband_vbl_unmask;
+
 static uint16_t xband_read_w(uint32_t address, void *context)
 {
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	xband_dbg_m68k = m68k;
+	xband_vbl_unmask = (!x->view_here && x->uart.gt_mode && xband_sync_link_up()) ? 1 : 0;
 	// Arm syncOTron breakpoints once (XBAND_SYNC_BP=1). Done here (not at
 	// init) because we need the live m68k_context and the fixed-window
 	// addresses only matter once the patch is running.
@@ -1688,6 +1698,24 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			// this, only blocks that happen to re-translate later fire.
 			m68k_invalidate_code_range(m68k, 0x3C0000, 0x3C4000);
 			fprintf(stderr, "[xband-bp] syncOTron breakpoints armed + fixed window invalidated\n");
+			// Dump the ACTUAL fixed-window bytes at the gotoRun->Run tail to
+			// compare against the listing (SET78 vRun $0D8C = 21FA08080078,
+			// sf inResync $0D92 = 51ED00FA, jsr syncOCompletion $0D96/$0D9A,
+			// bra goaway $0DA0 = 6000xxxx). If they differ, the patch's
+			// fixed-window install layout != the raw-binary listing offsets,
+			// which is why execution stops at $0D92 and runVBL never fires.
+			{
+				uint8_t *ss = (uint8_t *)gen->save_storage;
+				fprintf(stderr, "[xband-dump] save_storage[$0D80..$0DB0]:");
+				for (uint32_t a = 0x0D80; a <= 0x0DB0; a++)
+					fprintf(stderr, " %02X", ss[a ^ 1]);
+				fprintf(stderr, "\n");
+				// runVBL ($08BE) region too
+				fprintf(stderr, "[xband-dump] save_storage[$08B8..$08D0]:");
+				for (uint32_t a = 0x08B8; a <= 0x08D0; a++)
+					fprintf(stderr, " %02X", ss[a ^ 1]);
+				fprintf(stderr, "\n");
+			}
 			fflush(stderr);
 		}
 	}

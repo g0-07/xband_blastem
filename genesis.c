@@ -338,7 +338,15 @@ static void adjust_int_cycle(m68k_context * context, vdp_context * v_context)
 	}
 	context->int_cycle = CYCLE_NEVER;
 	uint8_t mask = context->status & 0x7;
-	if (mask < 6) {
+	// XBAND raw-game VBL-mask deadlock: when a raw cart (Sensible Soccer)
+	// runs under XBAND GameTalk, the sync leaves the mainline at imask=6,
+	// which normally masks the level-6 VBL -> the per-frame GameTalk VBL
+	// (runVBL) never fires -> the game hangs at its logo. Allow the VBL at
+	// imask==6 while the game is in the synced run state (set by xband.c).
+	// (XBAND-aware games like MK2 keep imask<6 and never hit this.)
+	extern uint8_t xband_vbl_unmask;
+	uint8_t vbl_mask_lvl = xband_vbl_unmask ? 7 : 6;
+	if (mask < vbl_mask_lvl) {
 		uint32_t next_vint = vdp_next_vint(v_context);
 		if (next_vint != CYCLE_NEVER) {
 			context->int_cycle = next_vint;
