@@ -4025,7 +4025,21 @@ uint16_t vdp_data_port_read(vdp_context * context)
 		context->flags &= ~FLAG_READ_FETCHED;
 		context->flags2 &= ~FLAG2_READ_PENDING;
 	}
+	// XBAND GameTalk: the patch's run VBL writes the VDP control port
+	// (SyncOTron display-mode flips) at interrupt time, which can land in
+	// the middle of a half-written mainline control sequence and derail cd.
+	// Real hardware does NOT freeze on the subsequent data-port read — it
+	// returns garbage (prefetch) and the game runs on. Keep the debugger
+	// trap for normal carts, but degrade to the hardware behaviour (warn
+	// once, return prefetch) when the XBAND mapper is active.
+	extern uint8_t xband_no_vdp_freeze;
 	if (context->cd & 1) {
+		if (xband_no_vdp_freeze) {
+			static uint8_t warned1;
+			if (!warned1) { warned1 = 1;
+				warning("XBAND: read from VDP data port while writes configured (cd=%X) — returning prefetch, not freezing\n", context->cd); }
+			return context->prefetch;
+		}
 		warning("Read from VDP data port while writes are configured, CPU is now frozen. VDP Address: %X, CD: %X\n", context->address, context->cd);
 		context->system->enter_debugger = 1;
 		return context->prefetch;
@@ -4038,6 +4052,12 @@ uint16_t vdp_data_port_read(vdp_context * context)
 	case VRAM_READ8:
 		break;
 	default:
+		if (xband_no_vdp_freeze) {
+			static uint8_t warned2;
+			if (!warned2) { warned2 = 1;
+				warning("XBAND: read from VDP data port with invalid source (cd=%X) — returning prefetch, not freezing\n", context->cd); }
+			return context->prefetch;
+		}
 		warning("Read from VDP data port with invalid source, CPU is now frozen. VDP Address: %X, CD: %X\n", context->address, context->cd);
 		context->system->enter_debugger = 1;
 		return context->prefetch;

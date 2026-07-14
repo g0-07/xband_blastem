@@ -1594,6 +1594,10 @@ static m68k_context *xband_dbg_m68k;
 // the 68k is executing (last prefetch) and the FRED mode bits. This is the
 // cheap way to identify silent spin loops (no trace events, JIT static) —
 // e.g. the post-EstablishSynch black-screen hang.
+// fwd decls (definitions live below, after the sync-bp handler)
+static uint32_t xband_dyn_base;
+static void xband_dyn_arm(m68k_context *m68k, genesis_context *gen);
+
 void xband_dump_exec_state(void)
 {
 	m68k_context *m68k = xband_dbg_m68k;
@@ -1603,10 +1607,53 @@ void xband_dump_exec_state(void)
 	// status = SR high byte: bits 0-2 = interrupt mask (>=6 masks the VBL),
 	// bit 5 = supervisor. If the mainline runs with imask>=6 in Run mode,
 	// the VBL never fires -> runVBL never runs -> game hangs at the logo.
-	fprintf(stderr, "[xband-exec] lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d depth=%d  SR-hi=$%02X imask=%d\n",
+	// Sensi's game frame counter $ff1ec8 (incremented by its VBL at $2780
+	// when $ff1ecc==0) drives all intro timers. If it FREEZES during the
+	// XBAND run while the VBL chain runs, the game clock is being starved
+	// (that would pin the Renegade screen forever).
+	uint32_t sensi_fc = 0; uint16_t sensi_hold = 0;
+	uint8_t p1a = 0, p1b = 0; uint16_t vblflag = 0;
+	if (gen->work_ram) {
+		uint8_t *wr = (uint8_t *)gen->work_ram;
+		sensi_fc  = ((uint32_t)wr[0x1EC8 ^ 1] << 8) | wr[0x1EC9 ^ 1];
+		sensi_hold = ((uint16_t)wr[0x1ECC ^ 1] << 8) | wr[0x1ECD ^ 1];
+		// Sensi pad RAM P1 ($ff49d6 TH1 / $ff49d7 TH0) — written by our
+		// sensiStorePad1 in run mode; a HELD A button must flip TH0 bit4 to 0
+		// ($33 -> $23). $ff1ec4 gates the VBL processing block at $26D6.
+		p1a = wr[0x49D6 ^ 1]; p1b = wr[0x49D7 ^ 1];
+		vblflag = ((uint16_t)wr[0x1EC4 ^ 1] << 8) | wr[0x1EC5 ^ 1];
+	}
+	fprintf(stderr, "[xband-exec] lpf=$%06X kill=$%02X ctl=$%02X latch=%d view=%d depth=%d  SR-hi=$%02X imask=%d  fc=%u hold=%u p1=%02X/%02X vf=%u\n",
 		m68k->last_prefetch_address, x->kill, x->control,
 		x->here_latch, x->view_here, x->here_depth,
-		m68k->status, m68k->status & 7);
+		m68k->status, m68k->status & 7, sensi_fc, sensi_hold, p1a, p1b, vblflag);
+	// Retry the dyn-BP arm from the heartbeat too (xband_read_w's tick may
+	// starve if the run mode reads little cart — heartbeat is time-based).
+	if (!xband_dyn_base && gen->save_storage) xband_dyn_arm(m68k, gen);
+	// RUN-TIME dump of the GTVBLVector table + live $78 vector. The arm-time dump
+	// showed DEADFACE (before patch install). Here (game-run) the patch IS installed
+	// in save_storage, so vRun@$1560 must read $003C0888 (runVBL). $78 (zero page) is
+	// the live VBL vector. If vRun is correct but $78 != $003C0888, a stray write
+	// after SET78 vRun clobbers $78; if vRun itself is wrong, the fill/corruption did.
+	if (!x->view_here) {
+		uint8_t *ss = (uint8_t *)gen->save_storage;
+		// The fixed-window "ram window" [base,bnd) decides SRAM vs game_cart.
+		// If vRun ($3C1554) is OUTSIDE it, SET78 vRun reads game_cart garbage.
+		uint32_t base = ((uint32_t)x->regs[0x60] << 6) | ((uint32_t)x->regs[0x61] << 14);
+		uint32_t bnd  = ((uint32_t)x->regs[0x64] << 6) | ((uint32_t)x->regs[0x65] << 14);
+		if (bnd > base + 0x4000) bnd = base + 0x4000;
+		(void)base; (void)bnd;
+		// Compare save_storage (68k view = ss[a^1]) to SENSI.BIN references:
+		//   runVBL $0888 = 48 E7 FF FE (movem);  gotoRun $0D28 = 51 ED 00 42 (sfa);
+		//   var table $1550.. = all zeros in the BIN.
+		// If code matches but $1550 is nonzero -> localized corruption of the
+		// variable table (a stray write / decompression fault at that offset).
+		fprintf(stderr, "[xband-cmp] runVBL$0888=%02X%02X%02X%02X(exp 48E7FFFE) gotoRun$0D28=%02X%02X%02X%02X(exp 51ED0042) vartab$1550=%02X%02X%02X%02X %02X%02X%02X%02X(exp 0)\n",
+			ss[0x0888^1], ss[0x0889^1], ss[0x088A^1], ss[0x088B^1],
+			ss[0x0D28^1], ss[0x0D29^1], ss[0x0D2A^1], ss[0x0D2B^1],
+			ss[0x1550^1], ss[0x1551^1], ss[0x1552^1], ss[0x1553^1],
+			ss[0x1554^1], ss[0x1555^1], ss[0x1556^1], ss[0x1557^1]);
+	}
 	fflush(stderr);
 }
 
@@ -1618,25 +1665,49 @@ void xband_dump_exec_state(void)
 // delta (d0 at the spreadError check) are visible. v16 listing offsets.
 static void xband_sync_bp_handler(m68k_context *ctx, uint32_t pc)
 {
+	// v20 listing offsets (SENSI.L after the errorRecover mask-toggle removal;
+	// every sensi.a edit SHIFTS these — re-derive from the listing per build).
 	const char *name = "?";
 	switch (pc) {
-	case 0x3C0C0C: name = "syncMaster-ENTER";  break;
-	case 0x3C0CE0: name = "syncSlave-ENTER";   break;
-	case 0x3C0CDC: name = "SYNC-ERROR";        break;
-	case 0x3C0D6A: name = "gotoRun-SUCCESS";   break;
-	case 0x3C0B0C: name = "errorRecover";      break;
-	case 0x3C0A6C: name = "spreadCheck";       break;
-	case 0x3C0C94: name = "M:waitSlaveEcho2";  break;
-	case 0x3C0CD0: name = "M:sendSyncLock";    break;
-	case 0x3C0CD4: name = "M:waitSlew(lock)";  break;
-	case 0x3C0CE6: name = "S:waitMsg(echo)";   break;
-	case 0x3C0D00: name = "S:sendEcho";        break;
-	case 0x300C0C: name = "ROM:syncMaster";    break;
-	case 0x300CE0: name = "ROM:syncSlave";     break;
-	case 0x300B0C: name = "ROM:errorRecover";  break;
-	case 0x300D6A: name = "ROM:gotoRun";       break;
-	case 0x300CDC: name = "ROM:SYNC-ERROR";    break;
+	case 0x3C0BCA: name = "syncMaster-ENTER";  break;
+	case 0x3C0C9E: name = "syncSlave-ENTER";   break;
+	case 0x3C0D28: name = "gotoRun-SUCCESS";   break;
+	case 0x3C0AD6: name = "errorRecover";      break;
+	case 0x3C0888: name = "runVBL-ENTER";      break;
+	case 0x3C0E3C: name = "waitForSlew";       break;
+	case 0x3C07CC: name = "goaway";            break;
+	case 0x3C066A: name = "reportError";       break;
+	case 0x3C0552: name = "returnToOS";        break;
+	case 0x3C083E: name = "gameLoopError";     break;
 	}
+	// gameLoopError ($083E): the run-mode kill. Dump the discriminating synco
+	// vars (a5 = patch vars block): holdOffByte(+$41), rxHoldoff(+$CD),
+	// latencyCount(+$F0), isLeader(+$F1), plus d6 (error code) and d1
+	// (rxPipeBytes from the failing rxThreeBytes). Distinguishes the
+	// latency-encoding-hole vs staggered-gotoRun hypotheses in one run.
+	if (pc == 0x3C083E) {
+		extern uint32_t m68k_read_long(uint32_t address, void *context);
+		uint32_t a5v = ctx->aregs[5];
+		uint32_t l40 = m68k_read_long(a5v + 0x40, ctx);
+		uint32_t lCC = m68k_read_long(a5v + 0xCC, ctx);
+		uint32_t lF0 = m68k_read_long(a5v + 0xF0, ctx);
+		fprintf(stderr, "[xband-gle] gameLoopError d6=$%04X d1=$%04X d0=$%04X holdOffByte=$%02X rxHoldoff=$%02X latencyCount=$%02X isLeader=%u a5=$%06X\n",
+			ctx->dregs[6] & 0xFFFF, ctx->dregs[1] & 0xFFFF, ctx->dregs[0] & 0xFFFF,
+			(l40 >> 16) & 0xFF, (lCC >> 16) & 0xFF,
+			(lF0 >> 24) & 0xFF, (lF0 >> 16) & 0xFF, a5v & 0xFFFFFF);
+	}
+	// reportError: the error code is ON TOP of the stack at entry (the caller
+	// pushed it) — read it directly so we see WHY each resync cycle starts.
+	if (pc == 0x3C066A) {
+		extern uint32_t m68k_read_long(uint32_t address, void *context);
+		uint32_t code = m68k_read_long(ctx->aregs[7], ctx);
+		fprintf(stderr, "[xband-err] reportError ENTRY code=$%04X (ret=$%06X)\n",
+			code >> 16, code & 0xFFFFFF);
+		// fall through to the generic dump too
+	}
+	// (two-copy scan removed: PROVEN single install at heap offset — the
+	// gotoRun signature lives ONLY at base+$0D28 where base varies per run.
+	// Dynamic re-arming below handles it.)
 	// current_cycle = monotonic m68k master-clock tick -> shows the exact
 	// order/timing of the master vs slave handshake across both boxes.
 	// Stack dump (top longwords) reveals the CALL CHAIN — who reached this
@@ -1653,10 +1724,129 @@ static void xband_sync_bp_handler(m68k_context *ctx, uint32_t pc)
 	fflush(stderr);
 }
 
+// DYNAMIC heap-copy breakpoints: the .smsg patch is installed at an OS-heap
+// offset that varies per run (proven: gotoRun signature only at base+$0D28,
+// base=$724 one run, different the next). Scan for the signature, then arm
+// breakpoints at base+listing-offset. Handler maps back via xband_dyn_base.
+static uint32_t xband_dyn_base;
+static uint32_t xband_dyn_a5; // patch var block (a5 at gotoRun), varies per run
+static const struct { uint16_t off; const char *name; } xband_dyn_bps[] = {
+	// run-mode flow (doThisVbl/txThreeBytes proven working in v22 — dropped
+	// to keep the log for the slew investigation)
+	{ 0x0926, "dataLate" },
+	{ 0x0944, "lostSync" },
+	{ 0x083E, "gameLoopError" },
+	{ 0x0D1A, "gotoRun" }, // v24 listing
+	// slew stall: why does the mainline never leave waitForSlew?
+	{ 0x0E12, "SyncOTron" },
+	{ 0x0E3C, "waitForSlew" },
+	{ 0x0A52, "slewVBL" },
+};
+static void xband_dyn_bp_handler(m68k_context *ctx, uint32_t pc)
+{
+	static int dlog = 0;
+	static uint32_t slew_thin = 0;
+	if (dlog >= 400) return;
+	uint32_t off = (pc - 0x3C0000 - xband_dyn_base) & 0xFFFF;
+	// thin out the per-frame slewVBL spam: log 1 in 16 (cycles stay visible)
+	if (off == 0x0A52 && (slew_thin++ & 15)) return;
+	// SyncOTron fires every run frame — drop it from the log entirely
+	if (off == 0x0E12) return;
+	dlog++;
+	const char *name = "?";
+	for (unsigned i = 0; i < sizeof(xband_dyn_bps)/sizeof(xband_dyn_bps[0]); i++)
+		if (xband_dyn_bps[i].off == off) { name = xband_dyn_bps[i].name; break; }
+	// capture the var block pointer from ANY milestone that runs with
+	// a5 -> patch vars (fixed-window pointer)
+	if ((ctx->aregs[5] & 0xFF0000) == 0x3C0000 && (ctx->aregs[5] & 0xFFFF) > 0x1000)
+		xband_dyn_a5 = ctx->aregs[5] & 0xFFFF;
+	// slewCount (a5+$1C, word) shows how far the slew still has to go —
+	// dump it on the slew-related milestones.
+	uint16_t slew = 0xFFFF;
+	if (xband_dyn_a5) {
+		genesis_context *sg = ctx->system;
+		uint8_t *ss8 = (uint8_t *)sg->save_storage;
+		slew = (uint16_t)((ss8[(xband_dyn_a5 + 0x1C) ^ 1] << 8) | ss8[(xband_dyn_a5 + 0x1D) ^ 1]);
+	}
+	fprintf(stderr, "[xband-dyn] %-13s @$%06X cyc=%llu d0=%08X d1=%08X d5=%08X slewCount=%d\n",
+		name, pc, (unsigned long long)ctx->current_cycle,
+		ctx->dregs[0], ctx->dregs[1], ctx->dregs[5], (int16_t)slew);
+	fflush(stderr);
+}
+// Called periodically from xband_read_w: locate the heap copy and arm.
+static void xband_dyn_arm(m68k_context *m68k, genesis_context *gen)
+{
+	static const uint8_t sig[8] = {0x51,0xED,0x00,0x42,0x10,0x2D,0x00,0xEE};
+	uint8_t *ss8 = (uint8_t *)gen->save_storage;
+	uint32_t found = 0;
+	for (uint32_t a = 0; a < 0x10000 - 8; a += 2) {
+		int hit = 1;
+		for (int i = 0; i < 8; i++) if (ss8[(a + i) ^ 1] != sig[i]) { hit = 0; break; }
+		if (hit) { found = a; break; }
+	}
+	// scan heartbeat (first few + every miss transition) so a silent
+	// no-find run is diagnosable
+	{
+		static int slog = 0;
+		if (slog < 4) { slog++;
+			fprintf(stderr, "[xband-dyn] scan: sig %s ($%04X)\n",
+				found ? "FOUND" : "not found", found);
+			fflush(stderr);
+		}
+	}
+	if (!found || found < 0x0D1A) return;
+	uint32_t base = found - 0x0D1A; // v24: gotoRun listing addr
+	if (base == xband_dyn_base && base) return; // already armed for this copy
+	xband_dyn_base = base;
+	for (unsigned i = 0; i < sizeof(xband_dyn_bps)/sizeof(xband_dyn_bps[0]); i++)
+		insert_breakpoint(m68k, 0x3C0000 + base + xband_dyn_bps[i].off, xband_dyn_bp_handler);
+	m68k_invalidate_code_range(m68k, 0x3C0000, 0x3C4000);
+	fprintf(stderr, "[xband-dyn] heap copy found: base=$%04X — %u breakpoints armed\n",
+		base, (unsigned)(sizeof(xband_dyn_bps)/sizeof(xband_dyn_bps[0])));
+	fflush(stderr);
+}
+
+// WILD-EXECUTION catcher: breakpoints on a grid past PatchEnd ($3C1568 in v20).
+// The FIRST hit is the moment control leaves legitimate patch code — the full
+// register set + a deep stack dump shows WHERE it came from (rts return addr /
+// RTE frame / caller chain). Subsequent hits are throttled: the interesting
+// event is the first divergence, not the wild loop it settles into.
+static void xband_wild_bp_handler(m68k_context *ctx, uint32_t pc)
+{
+	static int wild_hits = 0;
+	if (wild_hits >= 3) return;
+	wild_hits++;
+	extern uint32_t m68k_read_long(uint32_t address, void *context);
+	genesis_context *gen = ctx->system;
+	xband *x = gen ? gen->extra : NULL;
+	uint32_t a7 = ctx->aregs[7];
+	fprintf(stderr, "[xband-WILD] hit#%d @$%06X cyc=%llu  here_depth=%d view=%d latch=%d ctl=$%02X\n",
+		wild_hits, pc, (unsigned long long)ctx->current_cycle,
+		x ? x->here_depth : -1, x ? x->view_here : -1, x ? x->here_latch : -1,
+		x ? x->control : 0);
+	fprintf(stderr, "  D0-7: %08X %08X %08X %08X %08X %08X %08X %08X\n",
+		ctx->dregs[0], ctx->dregs[1], ctx->dregs[2], ctx->dregs[3],
+		ctx->dregs[4], ctx->dregs[5], ctx->dregs[6], ctx->dregs[7]);
+	fprintf(stderr, "  A0-7: %08X %08X %08X %08X %08X %08X %08X %08X  SR-hi=$%02X\n",
+		ctx->aregs[0], ctx->aregs[1], ctx->aregs[2], ctx->aregs[3],
+		ctx->aregs[4], ctx->aregs[5], ctx->aregs[6], ctx->aregs[7], ctx->status);
+	// Deep stack: 16 longs above AND 4 below A7 — return addresses / RTE frames
+	// tell us the jump origin even after the pop that got us here.
+	fprintf(stderr, "  stack[A7-16..A7+60]:");
+	for (int o = -16; o <= 60; o += 4)
+		fprintf(stderr, " %08X", m68k_read_long(a7 + o, ctx));
+	fprintf(stderr, "\n");
+	fflush(stderr);
+}
+
 // Set while a RAW game runs under XBAND GameTalk (view=0, gt_mode, peer up):
 // tells genesis.c to let the level-6 VBL through even at imask==6, breaking
 // the raw-game VBL-mask deadlock (Sensi hangs at the logo otherwise).
 uint8_t xband_vbl_unmask;
+// While the XBAND mapper is active: degrade BlastEm's VDP data-port-read
+// debugger traps to real-hardware behaviour (garbage read, no freeze) —
+// the run VBL's SyncOTron control-port writes can legitimately derail cd.
+uint8_t xband_no_vdp_freeze;
 
 static uint16_t xband_read_w(uint32_t address, void *context)
 {
@@ -1671,51 +1861,38 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	{
 		static int bp_armed = -1;
 		if (bp_armed < 0) { const char *e = getenv("XBAND_SYNC_BP"); bp_armed = (e && *e && *e != '0') ? 0 : 1; }
+		// Dynamic heap-copy re-scan: cheap check every 64K reads until found.
+		if (bp_armed >= 1 && !xband_dyn_base) {
+			static uint32_t scan_tick;
+			if (!(++scan_tick & 0xFFFF)) xband_dyn_arm(m68k, gen);
+		}
 		if (bp_armed == 0) {
 			bp_armed = 1;
-			insert_breakpoint(m68k, 0x3C0C0C, xband_sync_bp_handler); // syncMaster
-			insert_breakpoint(m68k, 0x3C0CE0, xband_sync_bp_handler); // syncSlave
-			insert_breakpoint(m68k, 0x3C0CDC, xband_sync_bp_handler); // all sync errors
-			insert_breakpoint(m68k, 0x3C0D6A, xband_sync_bp_handler); // gotoRun (success)
-			insert_breakpoint(m68k, 0x3C0B0C, xband_sync_bp_handler); // errorRecover
-			insert_breakpoint(m68k, 0x3C0A6C, xband_sync_bp_handler); // spreadError check (d0=delta)
-			insert_breakpoint(m68k, 0x3C0C94, xband_sync_bp_handler); // master: waitForSlaveEcho2 (pre-syncLock)
-			insert_breakpoint(m68k, 0x3C0CD0, xband_sync_bp_handler); // master: send syncLock
-			insert_breakpoint(m68k, 0x3C0CD4, xband_sync_bp_handler); // master: waitForSlew (post-lock)
-			insert_breakpoint(m68k, 0x3C0CE6, xband_sync_bp_handler); // slave: waitForMessage(echo)
-			insert_breakpoint(m68k, 0x3C0D00, xband_sync_bp_handler); // slave: send echo
-			// ALSO try myrombase ($300000) — the sync routines may run from
-			// the safe-ROM copy, not the $3C0000 RAM window. Whichever base
-			// fires tells us where the syncOTron actually executes.
-			insert_breakpoint(m68k, 0x300C0C, xband_sync_bp_handler); // syncMaster @ROM
-			insert_breakpoint(m68k, 0x300CE0, xband_sync_bp_handler); // syncSlave @ROM
-			insert_breakpoint(m68k, 0x300B0C, xband_sync_bp_handler); // errorRecover @ROM
-			insert_breakpoint(m68k, 0x300D6A, xband_sync_bp_handler); // gotoRun @ROM
-			insert_breakpoint(m68k, 0x300CDC, xband_sync_bp_handler); // sync error @ROM
+			// v20 listing offsets (re-derive from SENSI.L after every sensi.a edit!)
+			insert_breakpoint(m68k, 0x3C0BCA, xband_sync_bp_handler); // syncMaster
+			insert_breakpoint(m68k, 0x3C0C9E, xband_sync_bp_handler); // syncSlave
+			insert_breakpoint(m68k, 0x3C0D28, xband_sync_bp_handler); // gotoRun (success)
+			insert_breakpoint(m68k, 0x3C0AD6, xband_sync_bp_handler); // errorRecover
+			insert_breakpoint(m68k, 0x3C0888, xband_sync_bp_handler); // runVBL entry
+			insert_breakpoint(m68k, 0x3C0E3C, xband_sync_bp_handler); // waitForSlew
+			insert_breakpoint(m68k, 0x3C07CC, xband_sync_bp_handler); // goaway
+			insert_breakpoint(m68k, 0x3C066A, xband_sync_bp_handler); // reportError (err code on stack)
+			insert_breakpoint(m68k, 0x3C0552, xband_sync_bp_handler); // returnToOS (the resync-cycle driver)
+			insert_breakpoint(m68k, 0x3C083E, xband_sync_bp_handler); // gameLoopError (synco-var dump)
+			// WILD-EXECUTION grid: every even address in [$3C1568,$3C15B0] (past
+			// PatchEnd $1568) + the observed far strays. The first hit dumps the
+			// full register/stack context = the origin of the wild jump.
+			for (uint32_t wa = 0x3C1568; wa <= 0x3C15B0; wa += 2)
+				insert_breakpoint(m68k, wa, xband_wild_bp_handler);
+			insert_breakpoint(m68k, 0x3C15C2, xband_wild_bp_handler);
+			insert_breakpoint(m68k, 0x3C1602, xband_wild_bp_handler);
+			insert_breakpoint(m68k, 0x3C168A, xband_wild_bp_handler);
 			// Force re-translation of the fixed window so blocks already
 			// translated before this arm point pick up the breakpoints
 			// (line 1062 applies them only at (re)translation). Without
 			// this, only blocks that happen to re-translate later fire.
 			m68k_invalidate_code_range(m68k, 0x3C0000, 0x3C4000);
-			fprintf(stderr, "[xband-bp] syncOTron breakpoints armed + fixed window invalidated\n");
-			// Dump the ACTUAL fixed-window bytes at the gotoRun->Run tail to
-			// compare against the listing (SET78 vRun $0D8C = 21FA08080078,
-			// sf inResync $0D92 = 51ED00FA, jsr syncOCompletion $0D96/$0D9A,
-			// bra goaway $0DA0 = 6000xxxx). If they differ, the patch's
-			// fixed-window install layout != the raw-binary listing offsets,
-			// which is why execution stops at $0D92 and runVBL never fires.
-			{
-				uint8_t *ss = (uint8_t *)gen->save_storage;
-				fprintf(stderr, "[xband-dump] save_storage[$0D80..$0DB0]:");
-				for (uint32_t a = 0x0D80; a <= 0x0DB0; a++)
-					fprintf(stderr, " %02X", ss[a ^ 1]);
-				fprintf(stderr, "\n");
-				// runVBL ($08BE) region too
-				fprintf(stderr, "[xband-dump] save_storage[$08B8..$08D0]:");
-				for (uint32_t a = 0x08B8; a <= 0x08D0; a++)
-					fprintf(stderr, " %02X", ss[a ^ 1]);
-				fprintf(stderr, "\n");
-			}
+			fprintf(stderr, "[xband-bp] v20 syncOTron + wild-grid breakpoints armed, fixed window invalidated\n");
 			fflush(stderr);
 		}
 	}
@@ -2681,11 +2858,58 @@ static void *xband_fixed_write_w(uint32_t address, void *context, uint16_t value
 	// error code (ErrorList: 1=lostSync 2=sequence $10/$11=masterSync
 	// $12-$14=slaveSync $15=spread; also kGameTimeoutError etc.).
 	{
+		// v20: reportError=$066A, the `move (a7)+,errorType(a5)` store is at
+		// $066E (lpf shows the FOLLOWING prefetch, ~$0672-$0676). ErrorList:
+		// 1=lostSync 2=sequence $10/$11=masterSync $12-$14=slaveSync $15=spread.
 		uint32_t elpf = m68k->last_prefetch_address & 0xFFFFFF;
-		if (elpf >= 0x3C0680 && elpf <= 0x3C06C0) {
+		if (elpf >= 0x3C0660 && elpf <= 0x3C0690) {
 			fprintf(stderr, "[xband-err] reportError code <- $%04X (@$%06X lpf=$%06X)\n",
 				value, lo, elpf);
 			fflush(stderr);
+		}
+		// WRITE-WATCH on the late/lostSync counters (a5=$3C1C96 empirically:
+		// late=+$DE long @$1D74, lostSync=+$E2 @$1D78). The lpf at the write
+		// IS the incrementing instruction — the breakpoints at gameLoopError
+		// never fire (only jump-target blocks get them applied), so this is
+		// the reliable way to find WHO counts 'late' and under what path.
+		uint32_t wo = lo & 0xFFFF;
+		if (wo >= 0x1D74 && wo < 0x1D7C) {
+			static int wlog = 0;
+			if (wlog < 10) {
+				wlog++;
+				fprintf(stderr, "[xband-late] w @$%04X <- $%04X lpf=$%06X (a5-rel +$%02X) d0=%08X d1=%08X d6=%08X\n",
+					wo, value, elpf, wo - 0x1C96,
+					m68k->dregs[0], m68k->dregs[1], m68k->dregs[6]);
+				fflush(stderr);
+			}
+		}
+		// slewCount SETTER watch (word writes; dynamic a5+$1C). Skip the
+		// per-frame slewVBL decrement (value = old-1) by only logging when
+		// the value JUMPS upward (a new slew being armed) or is a first-see.
+		if (xband_dyn_a5 && wo == ((xband_dyn_a5 + 0x1C) & 0xFFFF)) {
+			static int slogw = 0;
+			static uint16_t last_val = 0;
+			if (slogw < 30 && (uint16_t)value > last_val) {
+				slogw++;
+				fprintf(stderr, "[xband-slewset] w @$%04X <- $%04X lpf=$%06X\n",
+					wo, value, elpf);
+				fflush(stderr);
+			}
+			last_val = (uint16_t)value;
+		}
+		// gameHoldoff (+$F3 -> $1D89) and frameOffset/holdOffByte (+$40/41 ->
+		// $1CD6/7) decide runVBL's path: nonzero diverts into the wait path,
+		// which NEVER bootstraps a TX (fifoEmpty=0 proves the normal path
+		// never ran). Log every write with lpf: who sets them, are they
+		// ever cleared before run? Word-writes covering the byte count too.
+		if ((wo & ~1u) == 0x1D88 || (wo & ~1u) == 0x1CD6) {
+			static int hlog = 0;
+			if (hlog < 24) {
+				hlog++;
+				fprintf(stderr, "[xband-hold] w @$%04X <- $%04X lpf=$%06X (a5-rel +$%02X)\n",
+					wo, value, elpf, wo - 0x1C96);
+				fflush(stderr);
+			}
 		}
 	}
 	xband_trace_dtab_write(x, m68k, lo, value, 1);
@@ -2723,6 +2947,44 @@ static void *xband_fixed_write_b(uint32_t address, void *context, uint8_t value)
 		if (elpf >= 0x3C0A60 && elpf <= 0x3C0A70) {
 			fprintf(stderr, "[xband-spread] syncOTron frame-delta=%d (thresh=%d; >thresh=spreadError->resync) lpf=$%06X\n",
 				(int)(int8_t)value, 16, elpf);
+			fflush(stderr);
+		}
+		// gameHoldoff (+$F3 @$1D89) / frameOffset,holdOffByte (+$40/41 @$1CD6/7)
+		// byte-writes — see the word-write watch: these route runVBL away from
+		// the bootstrap-TX path. Log writer lpf + value.
+		uint32_t wo = lo & 0xFFFF;
+		if (wo == 0x1D89 || wo == 0x1CD6 || wo == 0x1CD7) {
+			static int hlogb = 0;
+			if (hlogb < 30) {
+				hlogb++;
+				fprintf(stderr, "[xband-hold] b @$%04X <- $%02X lpf=$%06X (a5-rel +$%02X)\n",
+					wo, value, elpf, wo - 0x1C96);
+				fflush(stderr);
+			}
+		}
+		// latencyCount (+$F0 @$1D86) and rxHoldoff (+$CD @$1D63): gotoRun does
+		// rxHoldoff := latencyCount+1. If latencyCount is $FF at that moment
+		// (latency-8/defer encoding hole), rxHoldoff wraps to 0 -> the first
+		// run VBL expects peer data IMMEDIATELY -> empty pipe -> late ->
+		// lostSync. Log every write to both with lpf to catch the $FF.
+		if (wo == 0x1D86 || wo == 0x1D63) {
+			static int llogb = 0;
+			if (llogb < 40) {
+				llogb++;
+				fprintf(stderr, "[xband-lat] b @$%04X <- $%02X lpf=$%06X (%s)\n",
+					wo, value, elpf, wo == 0x1D86 ? "latencyCount" : "rxHoldoff");
+				fflush(stderr);
+			}
+		}
+	}
+	// slewCount SETTER watch (dynamic: a5+$1C, word — but byte-writes too):
+	// who arms the slews and with what value? lpf identifies the setter.
+	if (xband_dyn_a5 && ((lo & 0xFFFF) & ~1u) == ((xband_dyn_a5 + 0x1C) & ~1u)) {
+		static int slogb = 0;
+		if (slogb < 30) {
+			slogb++;
+			fprintf(stderr, "[xband-slewset] b @$%04X <- $%02X lpf=$%06X\n",
+				lo & 0xFFFF, value, m68k->last_prefetch_address & 0xFFFFFF);
 			fflush(stderr);
 		}
 	}
@@ -3018,7 +3280,11 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 					// real78 -> $3EEA hand-off whether it lands clean or
 					// $30000 too high.
 					int is_vbl = ((pc & 0xFFFF) >= 0x3E00 && (pc & 0xFFFF) <= 0x3F80);
-					if (((pc & 0xFF0000) || is_vbl) && mlog < 20) {
+					// Also log any RTE that resumes past PatchEnd ($3C1568 in
+					// v20) — if the wild jump arrives VIA this RTE, the frame
+					// here is its origin (goaway unwind gone wrong).
+					int is_wild = ((pc & 0xFFFFFF) >= 0x3C1568 && (pc & 0xFFFFFF) < 0x3C4000);
+					if (((pc & 0xFF0000) || is_vbl || is_wild) && mlog < 20) {
 						mlog++;
 						fprintf(stderr, "[xband-magic] RTE frame: A7=$%06X SR=$%04X PC=$%08X (a0=$%08X a1=$%08X d0=$%08X)\n",
 							a7, sr, pc, zm->aregs[0], zm->aregs[1], zm->dregs[0]);
@@ -3611,6 +3877,7 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	info.map[7].start = 0x3C0000;
 	info.map[7].end = 0x400000;
 	info.map[7].buffer = info.save_buffer;
+	xband_no_vdp_freeze = 1; // XBAND mapper active: no VDP-read freeze traps
 	info.map[7].read_16 = xband_fixed_read_w;
 	info.map[7].read_8 = xband_fixed_read_b;
 	info.map[7].write_16 = xband_fixed_write_w;

@@ -1076,7 +1076,14 @@ static void translate_m68k(m68k_context *context, m68kinst * inst)
 			// VBL handler ($26C4) + run-vbl ($3C0D8C..). If the game VBL
 			// ($26C4) never executes in Run mode, the doGameVBL trampoline is
 			// broken -> logo hangs, display not updated (the white lines).
-			int hit = ((a & 0xFFF000) == 0x3C0000 && (a & 0xFFF) >= 0x0A00 && (a & 0xFFF) < 0x1400)
+			// Keep the tight range that doesn't perturb matchmaking timing
+			// ($0A00-$1400 was the matchable config); ADD only the two specific
+			// low run-mode entry points (runVBL $0888, togamevbl $06AC) so we can
+			// see whether Run mode is reached, without covering the hot serial/RX
+			// code below $0A00 (which the seen[]-scan slowed enough to break sync).
+			uint32_t off = a - 0x3C0000;
+			int hit = ((a & 0xFFF000) == 0x3C0000 &&
+			           ((off >= 0x0A00 && off < 0x1400) || off == 0x0888 || off == 0x06AC))
 			       || (a >= 0x0026B0 && a < 0x002710);
 			if (hit) {
 				static uint32_t seen[2048]; static int nseen;
