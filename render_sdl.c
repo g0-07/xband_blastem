@@ -934,6 +934,10 @@ static void drain_events()
 	{
 		handle_event(&event);
 	}
+	// XBAND pad-injection channel (XBAND_PAD_TCP): apply pending synthetic
+	// gamepad state here — same thread as key-binding dispatch.
+	extern void xband_padinject_tick(void);
+	xband_padinject_tick();
 }
 
 static char *vid_std_names[NUM_VID_STD] = {"ntsc", "pal"};
