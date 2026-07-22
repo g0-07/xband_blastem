@@ -43,6 +43,7 @@ static volatile uint8_t inject_target[2];
 static uint8_t inject_applied[2];
 static volatile uint8_t inject_ready;
 static volatile uint8_t inject_save_req;
+static volatile uint8_t inject_load_req;
 
 /* 68k work-RAM peek/poke (RE tool): "r ADDR LEN" replies hex line, "w ADDR HEXBYTES"
  * replies "ok". Single request in flight; the serve thread blocks until the UI
@@ -94,10 +95,27 @@ static void padinject_serve(int listen_fd)
 					/* "s" = trigger a quicksave (ui.save_state equivalent) */
 					inject_save_req = 1;
 					inject_ready = 1;
+				} else if (line[0] == 'l' && !line[1]) {
+					/* "l" = trigger a quickload (ui.load_state equivalent) */
+					inject_load_req = 1;
+					inject_ready = 1;
 				} else if (line[0] == 'r' && line[1] == ' ') {
 					unsigned a; int l;
 					if (sscanf(line + 2, "%x %d", &a, &l) == 2 && l > 0 && l <= (int)sizeof(mem_data)) {
 						mem_addr = a; mem_len = l; mem_done = 0; mem_req = 1;
+						inject_ready = 1;
+						while (!mem_done) PAD_SLEEP();
+						char out[2*sizeof(mem_data) + 2];
+						int o = 0;
+						for (int i = 0; i < l; i++) o += sprintf(out + o, "%02X", mem_data[i]);
+						out[o++] = '\n';
+						send(fd, out, o, 0);
+					}
+				} else if (line[0] == 'z' && line[1] == ' ') {
+					/* "z ADDR LEN" = read Z80 RAM ($A00000-window offset) */
+					unsigned a; int l;
+					if (sscanf(line + 2, "%x %d", &a, &l) == 2 && l > 0 && l <= (int)sizeof(mem_data)) {
+						mem_addr = a; mem_len = l; mem_done = 0; mem_req = 4;
 						inject_ready = 1;
 						while (!mem_done) PAD_SLEEP();
 						char out[2*sizeof(mem_data) + 2];
@@ -265,6 +283,14 @@ void xband_padinject_tick(void)
 		current_system->save_state = QUICK_SAVE_SLOT + 1;
 		if (plog) { fprintf(plog, "save-state requested\n"); fflush(plog); }
 	}
+	if (inject_load_req) {
+		inject_load_req = 0;
+		/* mirrors bindings.c UI_LOAD_STATE: load quicksave slot */
+		if (current_system->load_state) {
+			current_system->load_state(current_system, QUICK_SAVE_SLOT);
+		}
+		if (plog) { fprintf(plog, "load-state requested\n"); fflush(plog); }
+	}
 	if (bp_arm_addr && current_system) {
 		genesis_context *gen = (genesis_context *)current_system;
 		if (gen->m68k) {
@@ -277,6 +303,14 @@ void xband_padinject_tick(void)
 		genesis_context *gen = (genesis_context *)current_system;
 		reg_a7 = gen->m68k ? gen->m68k->aregs[7] : 0;
 		reg_pc = gen->m68k ? gen->m68k->last_prefetch_address : 0;
+		mem_req = 0;
+		mem_done = 1;
+	} else if (mem_req == 4) {
+		genesis_context *gen = (genesis_context *)current_system;
+		for (int i = 0; i < mem_len; i++) {
+			uint32_t a = (mem_addr + i) & 0x1FFF; /* 8K Z80 RAM */
+			mem_data[i] = gen->zram ? gen->zram[a] : 0;
+		}
 		mem_req = 0;
 		mem_done = 1;
 	} else if (mem_req) {
