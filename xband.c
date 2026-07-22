@@ -3547,22 +3547,141 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 	return native;
 }
 
+// Serialize format tag: bump if the field layout below changes. Guards
+// against loading a state written by an older/newer build with a different
+// layout (there are no persisted XBAND states in the wild, but the
+// state-sync tunnel transfers these between two instances — both same build).
+#define XBAND_STATE_TAG 0x58420002u  // 'XB\0\2'
+
+static void xb_fifo_save(serialize_buffer *buf, xb_fifo *f)
+{
+	save_int32(buf, (uint32_t)f->head);
+	save_int32(buf, (uint32_t)f->tail);
+	save_buffer8(buf, f->buf, sizeof(f->buf));
+}
+static void xb_fifo_load(deserialize_buffer *buf, xb_fifo *f)
+{
+	f->head = load_int32(buf);
+	f->tail = load_int32(buf);
+	load_buffer8(buf, f->buf, sizeof(f->buf));
+}
+
 void xband_serialize(genesis_context *gen, serialize_buffer *buf)
 {
 	xband *x = get_xband(gen);
+	save_int32(buf, XBAND_STATE_TAG);
+	// --- registers + committed/pending control ---
 	save_int8(buf, x->kill);
 	save_int8(buf, x->control);
 	save_buffer8(buf, x->regs, XBAND_REGS);
+	save_int8(buf, x->soft_kill);
+	save_int8(buf, x->soft_ctl);
+	save_int8(buf, x->soft_pending);
+	// --- HERE latch / view / depth + sticky flags ---
+	save_int8(buf, x->saw_xband_os);
+	save_int8(buf, x->here_latch);
+	save_int8(buf, x->here_depth);
+	save_int8(buf, x->view_here);
+	save_int8(buf, x->fixed_code_dirty);
+	save_int32(buf, x->fixed_dirty_lo);
+	save_int32(buf, x->fixed_dirty_hi);
+	save_int8(buf, x->midcart_dirty);
+	// --- RX pacing / frame parity ---
+	save_int32(buf, x->rx_budget);
+	save_int16(buf, x->rx_last_vcounter);
+	save_int8(buf, x->frame_parity);
+	// --- SSF banking ---
+	save_int8(buf, x->ssf2_banking);
+	save_buffer8(buf, x->ssf2_banks, sizeof(x->ssf2_banks));
+	// --- patch-vector overlays ---
+	save_buffer32(buf, x->overlay_addr, 11);
+	save_buffer32(buf, x->overlay_off, 11);
+	for (int i = 0; i < 11; i++) save_int16(buf, x->overlay_orig[i]);
+	save_buffer8(buf, x->overlay_active, 11);
+	save_int8(buf, x->irq_push_level);
+	// --- UART FIFO state (NOT the live sockets / wall-clock) ---
+	xb_fifo_save(buf, &x->uart.tx);
+	xb_fifo_save(buf, &x->uart.rx);
+	save_int8(buf, x->uart.overrun);
+	save_int8(buf, x->uart.control1);
+	save_int8(buf, x->uart.control2);
+	save_int16(buf, x->uart.baud_div);
+	// --- stateful buffers (patch-installed / battery). game_cart & cart_space
+	//     are static ROM (identical across a clone) → skipped. Decode shadows
+	//     are derived → invalidated on load, not saved. ---
+	save_buffer16(buf, x->safe_ram, 0x8000);   // 64 KB
+	save_buffer16(buf, x->safe_rom, 0x40000);  // 512 KB
+	save_int8(buf, x->game_sram ? 1 : 0);
+	if (x->game_sram) {
+		uint32_t n = ((x->game_sram_end - x->game_sram_base) >> 1) + 1;
+		save_int32(buf, n);
+		save_buffer8(buf, x->game_sram, n);
+	}
 }
 
 void xband_deserialize(deserialize_buffer *buf, genesis_context *gen)
 {
 	xband *x = get_xband(gen);
+	uint32_t tag = load_int32(buf);
+	if (tag != XBAND_STATE_TAG) {
+		warning("XBAND state tag mismatch ($%08X); skipping mapper restore\n", tag);
+		return;
+	}
 	x->kill = load_int8(buf);
-	update_control(gen, load_int8(buf));
-	for (int i = 0; i < XBAND_REGS; i++)
-	{
-		xband_write_b(0x3BC001 + i*2, gen->m68k, load_int8(buf));
+	uint8_t ctl = load_int8(buf);
+	load_buffer8(buf, x->regs, XBAND_REGS);
+	x->control = ctl; // set directly; recompute below rebuilds derived state
+	x->soft_kill = load_int8(buf);
+	x->soft_ctl = load_int8(buf);
+	x->soft_pending = load_int8(buf);
+	x->saw_xband_os = load_int8(buf);
+	x->here_latch = load_int8(buf);
+	x->here_depth = load_int8(buf);
+	x->view_here = load_int8(buf);
+	x->fixed_code_dirty = load_int8(buf);
+	x->fixed_dirty_lo = load_int32(buf);
+	x->fixed_dirty_hi = load_int32(buf);
+	x->midcart_dirty = load_int8(buf);
+	x->rx_budget = load_int32(buf);
+	x->rx_last_vcounter = load_int16(buf);
+	x->frame_parity = load_int8(buf);
+	x->ssf2_banking = load_int8(buf);
+	load_buffer8(buf, x->ssf2_banks, sizeof(x->ssf2_banks));
+	load_buffer32(buf, x->overlay_addr, 11);
+	load_buffer32(buf, x->overlay_off, 11);
+	for (int i = 0; i < 11; i++) x->overlay_orig[i] = load_int16(buf);
+	load_buffer8(buf, x->overlay_active, 11);
+	x->irq_push_level = load_int8(buf);
+	xb_fifo_load(buf, &x->uart.tx);
+	xb_fifo_load(buf, &x->uart.rx);
+	x->uart.overrun = load_int8(buf);
+	x->uart.control1 = load_int8(buf);
+	x->uart.control2 = load_int8(buf);
+	x->uart.baud_div = load_int16(buf);
+	load_buffer16(buf, x->safe_ram, 0x8000);
+	load_buffer16(buf, x->safe_rom, 0x40000);
+	uint8_t has_sram = load_int8(buf);
+	if (has_sram) {
+		uint32_t n = load_int32(buf);
+		if (x->game_sram) {
+			uint32_t cap = ((x->game_sram_end - x->game_sram_base) >> 1) + 1;
+			load_buffer8(buf, x->game_sram, n < cap ? n : cap);
+		} else {
+			// no local game_sram buffer: consume the bytes to keep the stream aligned
+			for (uint32_t i = 0; i < n; i++) (void)load_int8(buf);
+		}
+	}
+	// Derived state: force a full rebuild. Decode shadows must be rebuilt from
+	// the restored regs/window config, and mem_pointers recomputed, or the JIT
+	// would execute stale-translated code from before the load.
+	x->srom_decode_base = 0;
+	x->midcart_key = 0;
+	xband_recompute_mempointers(gen);
+	if (gen->m68k) {
+		m68k_invalidate_code_range(gen->m68k, 0, 0x400000);
+	}
+	if (gen->z80) {
+		z80_invalidate_code_range(gen->z80, 0x8000, 0xFFFF);
 	}
 }
 
