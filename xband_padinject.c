@@ -48,11 +48,12 @@ static volatile uint8_t inject_save_req;
  * replies "ok". Single request in flight; the serve thread blocks until the UI
  * thread's tick has serviced it (emulation is paused during drain_events, so the
  * access is race-free with the 68k core). */
-static volatile int mem_req; /* 0=idle 1=read 2=write */
+static volatile int mem_req; /* 0=idle 1=read 2=write 3=regs */
 static volatile uint32_t mem_addr;
 static volatile int mem_len;
 static uint8_t mem_data[128];
 static volatile int mem_done;
+static volatile uint32_t reg_a7, reg_pc;
 
 #ifdef _WIN32
 #  define PAD_SLEEP() Sleep(1)
@@ -117,6 +118,14 @@ static void padinject_serve(int listen_fd)
 						while (!mem_done) PAD_SLEEP();
 						send(fd, "ok\n", 3, 0);
 					}
+				} else if (line[0] == 'g' && !line[1]) {
+					/* "g" = report 68k registers (a7 + resume pc) */
+					mem_req = 3; mem_done = 0;
+					inject_ready = 1;
+					while (!mem_done) PAD_SLEEP();
+					char out[64];
+					int o = sprintf(out, "a7=%08X pc=%08X\n", reg_a7, reg_pc);
+					send(fd, out, o, 0);
 				} else if (sscanf(line, "%u %x", &pad, &mask) == 2 && pad >= 1 && pad <= 2) {
 					inject_target[pad-1] = (uint8_t)mask;
 					inject_ready = 1;
@@ -213,7 +222,13 @@ void xband_padinject_tick(void)
 		current_system->save_state = QUICK_SAVE_SLOT + 1;
 		if (plog) { fprintf(plog, "save-state requested\n"); fflush(plog); }
 	}
-	if (mem_req) {
+	if (mem_req == 3) {
+		genesis_context *gen = (genesis_context *)current_system;
+		reg_a7 = gen->m68k ? gen->m68k->aregs[7] : 0;
+		reg_pc = gen->m68k ? gen->m68k->last_prefetch_address : 0;
+		mem_req = 0;
+		mem_done = 1;
+	} else if (mem_req) {
 		genesis_context *gen = (genesis_context *)current_system;
 		for (int i = 0; i < mem_len; i++) {
 			uint32_t a = (mem_addr + i) & 0xFFFF;
