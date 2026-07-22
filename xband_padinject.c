@@ -34,12 +34,14 @@
 
 #include "system.h"
 #include "io.h"
+#include "saves.h"
 
 extern system_header *current_system;
 
 static volatile uint8_t inject_target[2];
 static uint8_t inject_applied[2];
 static volatile uint8_t inject_ready;
+static volatile uint8_t inject_save_req;
 
 /* button order matches the mask bits above */
 static const uint8_t mask_buttons[8] = {
@@ -67,7 +69,11 @@ static void padinject_serve(int listen_fd)
 				line[pos] = 0;
 				pos = 0;
 				unsigned pad, mask;
-				if (sscanf(line, "%u %x", &pad, &mask) == 2 && pad >= 1 && pad <= 2) {
+				if (line[0] == 's' && !line[1]) {
+					/* "s" = trigger a quicksave (ui.save_state equivalent) */
+					inject_save_req = 1;
+					inject_ready = 1;
+				} else if (sscanf(line, "%u %x", &pad, &mask) == 2 && pad >= 1 && pad <= 2) {
 					inject_target[pad-1] = (uint8_t)mask;
 					inject_ready = 1;
 				}
@@ -156,6 +162,12 @@ void xband_padinject_tick(void)
 	}
 	if (!inject_ready || !current_system) {
 		return;
+	}
+	if (inject_save_req) {
+		inject_save_req = 0;
+		/* mirrors bindings.c UI_SAVE_STATE */
+		current_system->save_state = QUICK_SAVE_SLOT + 1;
+		if (plog) { fprintf(plog, "save-state requested\n"); fflush(plog); }
 	}
 	for (int pad = 0; pad < 2; pad++) {
 		uint8_t want = inject_target[pad];
