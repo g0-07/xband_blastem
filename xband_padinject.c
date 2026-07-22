@@ -35,6 +35,7 @@
 #include "system.h"
 #include "io.h"
 #include "saves.h"
+#include "genesis.h"
 
 extern system_header *current_system;
 
@@ -42,6 +43,22 @@ static volatile uint8_t inject_target[2];
 static uint8_t inject_applied[2];
 static volatile uint8_t inject_ready;
 static volatile uint8_t inject_save_req;
+
+/* 68k work-RAM peek/poke (RE tool): "r ADDR LEN" replies hex line, "w ADDR HEXBYTES"
+ * replies "ok". Single request in flight; the serve thread blocks until the UI
+ * thread's tick has serviced it (emulation is paused during drain_events, so the
+ * access is race-free with the 68k core). */
+static volatile int mem_req; /* 0=idle 1=read 2=write */
+static volatile uint32_t mem_addr;
+static volatile int mem_len;
+static uint8_t mem_data[128];
+static volatile int mem_done;
+
+#ifdef _WIN32
+#  define PAD_SLEEP() Sleep(1)
+#else
+#  define PAD_SLEEP() usleep(1000)
+#endif
 
 /* button order matches the mask bits above */
 static const uint8_t mask_buttons[8] = {
@@ -73,6 +90,33 @@ static void padinject_serve(int listen_fd)
 					/* "s" = trigger a quicksave (ui.save_state equivalent) */
 					inject_save_req = 1;
 					inject_ready = 1;
+				} else if (line[0] == 'r' && line[1] == ' ') {
+					unsigned a; int l;
+					if (sscanf(line + 2, "%x %d", &a, &l) == 2 && l > 0 && l <= (int)sizeof(mem_data)) {
+						mem_addr = a; mem_len = l; mem_done = 0; mem_req = 1;
+						inject_ready = 1;
+						while (!mem_done) PAD_SLEEP();
+						char out[2*sizeof(mem_data) + 2];
+						int o = 0;
+						for (int i = 0; i < l; i++) o += sprintf(out + o, "%02X", mem_data[i]);
+						out[o++] = '\n';
+						send(fd, out, o, 0);
+					}
+				} else if (line[0] == 'w' && line[1] == ' ') {
+					unsigned a; char hex[2*sizeof(mem_data) + 1];
+					if (sscanf(line + 2, "%x %256s", &a, hex) == 2) {
+						int l = (int)strlen(hex) / 2;
+						if (l > (int)sizeof(mem_data)) l = (int)sizeof(mem_data);
+						for (int i = 0; i < l; i++) {
+							unsigned b;
+							sscanf(hex + 2*i, "%2x", &b);
+							mem_data[i] = (uint8_t)b;
+						}
+						mem_addr = a; mem_len = l; mem_done = 0; mem_req = 2;
+						inject_ready = 1;
+						while (!mem_done) PAD_SLEEP();
+						send(fd, "ok\n", 3, 0);
+					}
 				} else if (sscanf(line, "%u %x", &pad, &mask) == 2 && pad >= 1 && pad <= 2) {
 					inject_target[pad-1] = (uint8_t)mask;
 					inject_ready = 1;
@@ -168,6 +212,23 @@ void xband_padinject_tick(void)
 		/* mirrors bindings.c UI_SAVE_STATE */
 		current_system->save_state = QUICK_SAVE_SLOT + 1;
 		if (plog) { fprintf(plog, "save-state requested\n"); fflush(plog); }
+	}
+	if (mem_req) {
+		genesis_context *gen = (genesis_context *)current_system;
+		for (int i = 0; i < mem_len; i++) {
+			uint32_t a = (mem_addr + i) & 0xFFFF;
+			uint16_t *w = gen->work_ram + (a >> 1);
+			if (mem_req == 1) {
+				mem_data[i] = (a & 1) ? (uint8_t)(*w & 0xFF) : (uint8_t)(*w >> 8);
+			} else if (a & 1) {
+				*w = (uint16_t)((*w & 0xFF00) | mem_data[i]);
+			} else {
+				*w = (uint16_t)((*w & 0x00FF) | (mem_data[i] << 8));
+			}
+		}
+		if (plog) { fprintf(plog, "mem %s $FF%04X len %d\n", mem_req == 1 ? "read" : "WRITE", mem_addr & 0xFFFF, mem_len); fflush(plog); }
+		mem_req = 0;
+		mem_done = 1;
 	}
 	for (int pad = 0; pad < 2; pad++) {
 		uint8_t want = inject_target[pad];
