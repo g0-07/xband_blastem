@@ -54,6 +54,9 @@ static volatile int mem_len;
 static uint8_t mem_data[128];
 static volatile int mem_done;
 static volatile uint32_t reg_a7, reg_pc;
+static volatile uint32_t bp_arm_addr;   /* nonzero -> insert breakpoint at this addr in tick */
+static volatile int bp_hits;            /* how many more hits to log (0 = disabled) */
+static uint32_t bp_active_addr;
 
 #ifdef _WIN32
 #  define PAD_SLEEP() Sleep(1)
@@ -117,6 +120,16 @@ static void padinject_serve(int listen_fd)
 						inject_ready = 1;
 						while (!mem_done) PAD_SLEEP();
 						send(fd, "ok\n", 3, 0);
+					}
+				} else if (line[0] == 'b' && line[1] == ' ') {
+					/* "b ADDR [N]" = log all regs on next N executions of ADDR
+					 * to xband-bp.log (default N=1). Serviced in the tick. */
+					unsigned a; int n = 1;
+					if (sscanf(line + 2, "%x %d", &a, &n) >= 1) {
+						bp_hits = n > 0 ? n : 1;
+						bp_arm_addr = a;
+						inject_ready = 1;
+						send(fd, "armed\n", 6, 0);
 					}
 				} else if (line[0] == 'g' && !line[1]) {
 					/* "g" = report 68k registers (a7 + resume pc) */
@@ -199,6 +212,36 @@ static void padinject_init(void)
 	fprintf(stderr, "[xband-pad] listening on 127.0.0.1:%d\n", port);
 }
 
+/* Breakpoint handler: log full 68k register set to a file, then (once the
+ * requested hit count is exhausted) remove the breakpoint. Runs on the 68k
+ * execution thread at the trapped instruction. */
+static void xband_bp_handler(m68k_context *ctx, uint32_t address)
+{
+	FILE *bl = fopen("xband-bp.log", "a");
+	if (bl) {
+		fprintf(bl, "PC=%06X hits_left=%d\n", address, bp_hits);
+		for (int i = 0; i < 8; i++) fprintf(bl, " d%d=%08X", i, ctx->dregs[i]);
+		fprintf(bl, "\n");
+		for (int i = 0; i < 8; i++) fprintf(bl, " a%d=%08X", i, ctx->aregs[i]);
+		fprintf(bl, "\n");
+		genesis_context *g = (genesis_context *)ctx->system;
+		if (g && g->work_ram) {
+			uint32_t sp = ctx->aregs[7] & 0xFFFF;
+			fprintf(bl, " stack:");
+			for (int i = 0; i < 12; i++) {
+				uint32_t a = (sp + i*2) & 0xFFFF;
+				fprintf(bl, " %04X", g->work_ram[a >> 1]);
+			}
+			fprintf(bl, "\n");
+		}
+		fclose(bl);
+	}
+	if (bp_hits > 0 && --bp_hits == 0) {
+		remove_breakpoint(ctx, address);
+		bp_active_addr = 0;
+	}
+}
+
 /* Called from the UI thread's event pump — same thread that dispatches key
  * bindings, so gamepad_down/up here is exactly as safe as a keypress. */
 void xband_padinject_tick(void)
@@ -221,6 +264,14 @@ void xband_padinject_tick(void)
 		/* mirrors bindings.c UI_SAVE_STATE */
 		current_system->save_state = QUICK_SAVE_SLOT + 1;
 		if (plog) { fprintf(plog, "save-state requested\n"); fflush(plog); }
+	}
+	if (bp_arm_addr && current_system) {
+		genesis_context *gen = (genesis_context *)current_system;
+		if (gen->m68k) {
+			insert_breakpoint(gen->m68k, bp_arm_addr, xband_bp_handler);
+			bp_active_addr = bp_arm_addr;
+		}
+		bp_arm_addr = 0;
 	}
 	if (mem_req == 3) {
 		genesis_context *gen = (genesis_context *)current_system;
