@@ -9,10 +9,38 @@
 
 #include "xband_sync.h"
 #include "xband_uart.h"
+#include "system.h"
+#include "genesis.h"
+#include "serialize.h"
+#include "m68k_core.h"
+/* forward decl (m68k_internal.h has macros that clash here) */
+code_ptr get_native_address_trans(m68k_context *context, uint32_t address);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+
+/* --- Phase B: full-state clone at match start (opt-in XBAND_STATE_SYNC) ---
+ * Two frame-locked instances are NOT cycle-locked: the Z80/YM sound
+ * subsystem drifts and Sensi couples that into gameplay -> music-on desync.
+ * A one-time full-state clone (master -> slave) makes both instances
+ * bit-identical; from there identical frame inputs keep them identical
+ * INCLUDING audio. Strictly opt-in so every other 2-instance flow
+ * (MK2/SSF2/Madden/NHL/RR3/NBA) is byte-for-byte unchanged. */
+extern system_header *current_system;
+static int      g_state_sync   = -1;  /* -1 = not yet read from env */
+static int      g_state_synced = 0;
+static uint64_t g_gt_frames    = 0;   /* frames elapsed since local GameTalk TX began */
+#define XBAND_STATE_SYNC_AT 180        /* clone ~3 s into GameTalk (master's clock) */
+
+static int state_sync_enabled(void)
+{
+	if (g_state_sync < 0) {
+		const char *e = getenv("XBAND_STATE_SYNC");
+		g_state_sync = (e && *e && *e != '0') ? 1 : 0;
+	}
+	return g_state_sync;
+}
 
 #ifdef _WIN32
 #  include <winsock2.h>
@@ -337,6 +365,65 @@ static int xs_recv_all(uint8_t *buf, int len, const char *what)
 	return 0;
 }
 
+// Blocking send of the whole buffer. Returns 0 ok, -1 dropped.
+static int xs_send_all(const uint8_t *buf, int len, const char *what)
+{
+	int off = 0;
+	while (off < len) {
+		int sent = send(g_peer, (const char *)buf + off, len - off, 0);
+		if (sent <= 0) { xs_drop_peer(what); return -1; }
+		off += sent;
+	}
+	return 0;
+}
+
+// Master side: serialize the full genesis state and stream it to the peer as
+// [size:4-BE][blob]. Runs at the frame barrier (68k yielded to render).
+static void xs_send_state_blob(void)
+{
+	genesis_context *gen = (genesis_context *)current_system;
+	if (!gen || !gen->m68k) return;
+	serialize_buffer sb;
+	init_serialize(&sb);
+	genesis_serialize(gen, &sb, gen->m68k->last_prefetch_address, 1);
+	uint8_t szh[4] = {
+		(uint8_t)(sb.size >> 24), (uint8_t)(sb.size >> 16),
+		(uint8_t)(sb.size >> 8),  (uint8_t)(sb.size)
+	};
+	fprintf(stderr, "[xband-statesync] MASTER sending %u-byte state @frame %llu\n",
+		(unsigned)sb.size, (unsigned long long)g_frame_count);
+	if (xs_send_all(szh, 4, "statesync-size") == 0) {
+		xs_send_all(sb.data, (int)sb.size, "statesync-blob");
+	}
+	free(sb.data);
+}
+
+// Slave side: receive [size:4-BE][blob] and deserialize -> become a clone of
+// the master. resume_pc is rebuilt from the restored 68k PC exactly like
+// load_state() so the frame loop resumes at the cloned instruction boundary.
+static void xs_recv_state_blob(void)
+{
+	uint8_t szh[4];
+	if (xs_recv_all(szh, 4, "statesync-size") < 0) return;
+	uint32_t size = ((uint32_t)szh[0] << 24) | ((uint32_t)szh[1] << 16)
+	              | ((uint32_t)szh[2] << 8)  | (uint32_t)szh[3];
+	if (size == 0 || size > 4u*1024*1024) { xs_drop_peer("statesync-badsize"); return; }
+	uint8_t *blob = malloc(size);
+	if (!blob) { xs_drop_peer("statesync-oom"); return; }
+	if (xs_recv_all(blob, (int)size, "statesync-blob") < 0) { free(blob); return; }
+	genesis_context *gen = (genesis_context *)current_system;
+	if (gen && gen->m68k) {
+		deserialize_buffer db;
+		init_deserialize(&db, blob, size);
+		genesis_deserialize(&db, gen);
+		uint32_t pc = gen->m68k->last_prefetch_address;
+		gen->m68k->resume_pc = get_native_address_trans(gen->m68k, pc);
+		fprintf(stderr, "[xband-statesync] SLAVE cloned %u-byte state, resume pc=$%06X\n",
+			(unsigned)size, pc);
+	}
+	free(blob);
+}
+
 void xband_sync_tick(void)
 {
 	// XBAND diag: periodic VRAM+CRAM snapshot (XBAND_DUMP_VRAM=path) for
@@ -402,11 +489,30 @@ void xband_sync_tick(void)
 	// peer emitted during its frame N are in our RX FIFO before our frame
 	// N+1 begins — frame-deterministic delivery, no wall-clock in the path.
 	g_frame_count++;
-	uint8_t msg[2 + sizeof g_txq];
+
+	// State-sync trigger (opt-in): the MASTER (LISTEN) alone decides the clone
+	// frame — counting from its own GameTalk start — and signals it via the ctl
+	// byte, so the per-box GameTalk-start stagger doesn't matter (both react on
+	// the same frame-locked barrier). ctl bit0 = "state blob follows this
+	// frame's payload". Only sent when XBAND_STATE_SYNC is on, keeping the wire
+	// format 2-byte-header-identical for every other flow.
+	int sync = state_sync_enabled();
+	uint8_t ctl = 0;
+	int send_blob = 0;
+	if (sync && g_gt_tx_seen) g_gt_frames++;
+	if (sync && g_mode == XS_MODE_LISTEN && !g_state_synced
+	    && g_gt_tx_seen && g_gt_frames >= XBAND_STATE_SYNC_AT) {
+		ctl = 1;
+		send_blob = 1;
+	}
+
+	uint8_t msg[3 + sizeof g_txq];
+	int hlen = sync ? 3 : 2;
 	msg[0] = (uint8_t)(g_frame_count & 0xFF);
 	msg[1] = (uint8_t)g_txq_n;
-	memcpy(msg + 2, g_txq, g_txq_n);
-	int total = 2 + (int)g_txq_n;
+	if (sync) msg[2] = ctl;
+	memcpy(msg + hlen, g_txq, g_txq_n);
+	int total = hlen + (int)g_txq_n;
 	g_tunnel_tx_total += g_txq_n;
 	g_txq_n = 0;
 
@@ -419,14 +525,25 @@ void xband_sync_tick(void)
 		}
 		off += sent;
 	}
+	if (send_blob) {
+		xs_send_state_blob();
+		g_state_synced = 1;  // master keeps its own state; clone is one-shot
+	}
 
-	uint8_t hdr[2];
-	if (xs_recv_all(hdr, 2, "recv-hdr") < 0) return;
+	uint8_t hdr[3];
+	if (xs_recv_all(hdr, hlen, "recv-hdr") < 0) return;
 	uint8_t in = hdr[0];
 	uint8_t payload_n = hdr[1];
+	uint8_t in_ctl = sync ? hdr[2] : 0;
 	uint8_t payload[sizeof g_txq];
 	if (payload_n) {
 		if (xs_recv_all(payload, payload_n, "recv-payload") < 0) return;
+	}
+	if (in_ctl & 1) {
+		// Peer (master) is streaming its full state after the payload —
+		// receive + deserialize to become its clone.
+		xs_recv_state_blob();
+		g_state_synced = 1;
 	}
 	// DOUBLE-BUFFERED, READ-SYNCHRONOUS INGEST: the barrier runs in the
 	// render path at ~line 230, six lines AFTER the VBL read (line 224) —
