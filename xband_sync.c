@@ -28,10 +28,35 @@ code_ptr get_native_address_trans(m68k_context *context, uint32_t address);
  * INCLUDING audio. Strictly opt-in so every other 2-instance flow
  * (MK2/SSF2/Madden/NHL/RR3/NBA) is byte-for-byte unchanged. */
 extern system_header *current_system;
+/* Locate the isLeader byte in save_storage via the myGameID anchor: the vars
+ * block starts its upload section with `long myGameID` = $73B2089E at var
+ * offset $D2; isLeader is at var offset $F1 (= anchor + $1F). The same
+ * constant also exists in the patch CODE copy as the immediate of
+ * `move.l #gamePatchID,myGameID(a5)` (2B7C 73B2 089E 00D2) — skipped via the
+ * 2B7C prefix. Version-robust (unlike code signatures, which broke v20->v44).
+ * save_storage bytes at 68k offset o live at ((uint8_t*)ss)[o^1]. */
+static uint32_t xs_find_isleader(genesis_context *gen)
+{
+	if (!gen || !gen->save_storage) return 0;
+	uint8_t *ss = (uint8_t *)gen->save_storage;
+	static const uint8_t gid[4] = {0x73,0xB2,0x08,0x9E};
+	for (uint32_t a = 2; a < 0x10000 - 8; a += 2) {
+		int hit = 1;
+		for (int i = 0; i < 4; i++) if (ss[(a+i) ^ 1] != gid[i]) { hit = 0; break; }
+		if (!hit) continue;
+		if (ss[(a-2) ^ 1] == 0x2B && ss[(a-1) ^ 1] == 0x7C) continue; /* code immediate */
+		return (a - 0xD2 + 0xF1) & 0xFFFF;
+	}
+	return 0;
+}
 static int      g_state_sync   = -1;  /* -1 = not yet read from env */
 static int      g_state_synced = 0;
 static uint64_t g_gt_frames    = 0;   /* frames elapsed since local GameTalk TX began */
-#define XBAND_STATE_SYNC_AT 180        /* clone ~3 s into GameTalk (master's clock) */
+#define XBAND_STATE_SYNC_AT 1800       /* clone ~30 s into GameTalk: past boot/
+                                        * EstablishSynch, in the steady doThisVbl
+                                        * run mode — the most benign protocol
+                                        * moment to clone (boot-time clones hit
+                                        * the fragile sync phase -> resets) */
 
 static int state_sync_enabled(void)
 {
@@ -390,8 +415,12 @@ static void xs_send_state_blob(void)
 		(uint8_t)(sb.size >> 24), (uint8_t)(sb.size >> 16),
 		(uint8_t)(sb.size >> 8),  (uint8_t)(sb.size)
 	};
-	fprintf(stderr, "[xband-statesync] MASTER sending %u-byte state @frame %llu\n",
-		(unsigned)sb.size, (unsigned long long)g_frame_count);
+	{
+		uint32_t lo = xs_find_isleader(gen);
+		fprintf(stderr, "[xband-statesync] MASTER sending %u-byte state @frame %llu (my isLeader@$%04X = %02X)\n",
+			(unsigned)sb.size, (unsigned long long)g_frame_count,
+			lo, lo ? ((uint8_t *)gen->save_storage)[lo ^ 1] : 0xEE);
+	}
 	if (xs_send_all(szh, 4, "statesync-size") == 0) {
 		xs_send_all(sb.data, (int)sb.size, "statesync-blob");
 	}
@@ -413,9 +442,36 @@ static void xs_recv_state_blob(void)
 	if (xs_recv_all(blob, (int)size, "statesync-blob") < 0) { free(blob); return; }
 	genesis_context *gen = (genesis_context *)current_system;
 	if (gen && gen->m68k) {
+		// Preserve OUR GameTalk role across the clone. Heap layouts differ
+		// per box, so scan TWICE: pre-load with our layout (read my role),
+		// post-load with the master's layout (write it back).
+		// save_storage bytes at 68k offset o live at ((uint8_t*)ss)[o^1].
+		uint8_t my_leader = 0, have_leader = 0;
+		{
+			uint32_t lo = xs_find_isleader(gen);   /* our heap layout */
+			if (lo) {
+				my_leader = ((uint8_t *)gen->save_storage)[lo ^ 1];
+				have_leader = 1;
+				fprintf(stderr, "[xband-statesync] pre-load role: isLeader@$%04X = %02X\n", lo, my_leader);
+			} else {
+				fprintf(stderr, "[xband-statesync] WARN: pre-load isLeader not found — role may clash\n");
+			}
+		}
 		deserialize_buffer db;
 		init_deserialize(&db, blob, size);
 		genesis_deserialize(&db, gen);
+		if (have_leader) {
+			uint32_t lo = xs_find_isleader(gen);   /* master's heap layout now */
+			if (lo) {
+				uint8_t *ss = (uint8_t *)gen->save_storage;
+				uint8_t cloned = ss[lo ^ 1];
+				ss[lo ^ 1] = my_leader;
+				fprintf(stderr, "[xband-statesync] role restore: isLeader@$%04X cloned=%02X -> mine=%02X\n",
+					lo, cloned, my_leader);
+			} else {
+				fprintf(stderr, "[xband-statesync] WARN: post-load isLeader not found — role may clash\n");
+			}
+		}
 		uint32_t pc = gen->m68k->last_prefetch_address;
 		gen->m68k->resume_pc = get_native_address_trans(gen->m68k, pc);
 		fprintf(stderr, "[xband-statesync] SLAVE cloned %u-byte state, resume pc=$%06X\n",
@@ -500,10 +556,17 @@ void xband_sync_tick(void)
 	uint8_t ctl = 0;
 	int send_blob = 0;
 	if (sync && g_gt_tx_seen) g_gt_frames++;
-	if (sync && g_mode == XS_MODE_LISTEN && !g_state_synced
+	// PERIODIC re-clone: a single clone aligns both boxes bit-exactly, but a
+	// slow residual nondeterminism source re-diverges them over minutes
+	// (observed: visible desync before half-time). Re-cloning every
+	// XBAND_STATE_SYNC_AT frames keeps the accumulated drift below
+	// visibility permanently. The clone rides the frame barrier (<1 frame
+	// on localhost) and lands in the steady doThisVbl run-mode cadence.
+	if (sync && g_mode == XS_MODE_LISTEN
 	    && g_gt_tx_seen && g_gt_frames >= XBAND_STATE_SYNC_AT) {
 		ctl = 1;
 		send_blob = 1;
+		g_gt_frames = 0;  // restart the interval
 	}
 
 	uint8_t msg[3 + sizeof g_txq];

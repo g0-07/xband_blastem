@@ -1729,6 +1729,30 @@ static void xband_sync_bp_handler(m68k_context *ctx, uint32_t pc)
 // base=$724 one run, different the next). Scan for the signature, then arm
 // breakpoints at base+listing-offset. Handler maps back via xband_dyn_base.
 static uint32_t xband_dyn_base;
+
+// Accessor for xband_sync.c's state-clone role restore: the patch heap-copy
+// base inside save_storage (0 = not located yet).
+uint32_t xband_dyn_heap_base(void)
+{
+	return xband_dyn_base;
+}
+
+// On-demand heap-base scan (no breakpoint arming) for xband_sync.c's clone
+// role restore: locate the patch copy via the gotoRun signature. Needed
+// TWICE around a state clone — the pre-load scan sees OUR heap layout, the
+// post-load scan sees the master's (heap bases differ per box).
+uint32_t xband_scan_heap_base(genesis_context *gen)
+{
+	static const uint8_t sig[8] = {0x51,0xED,0x00,0x42,0x10,0x2D,0x00,0xEE};
+	if (!gen || !gen->save_storage) return 0;
+	uint8_t *ss8 = (uint8_t *)gen->save_storage;
+	for (uint32_t a = 0; a < 0x10000 - 8; a += 2) {
+		int hit = 1;
+		for (int i = 0; i < 8; i++) if (ss8[(a + i) ^ 1] != sig[i]) { hit = 0; break; }
+		if (hit) return (a >= 0x0D1A) ? a - 0x0D1A : 0;
+	}
+	return 0;
+}
 static uint32_t xband_dyn_a5; // patch var block (a5 at gotoRun), varies per run
 static const struct { uint16_t off; const char *name; } xband_dyn_bps[] = {
 	// run-mode flow (doThisVbl/txThreeBytes proven working in v22 — dropped
@@ -3551,7 +3575,7 @@ void *xband_try_recover_native(uint32_t fault_addr, void *m68k_ctx)
 // against loading a state written by an older/newer build with a different
 // layout (there are no persisted XBAND states in the wild, but the
 // state-sync tunnel transfers these between two instances — both same build).
-#define XBAND_STATE_TAG 0x58420002u  // 'XB\0\2'
+#define XBAND_STATE_TAG 0x58420003u  // 'XB\0\3'
 
 static void xb_fifo_save(serialize_buffer *buf, xb_fifo *f)
 {
@@ -3611,6 +3635,15 @@ void xband_serialize(genesis_context *gen, serialize_buffer *buf)
 	//     are derived → invalidated on load, not saved. ---
 	save_buffer16(buf, x->safe_ram, 0x8000);   // 64 KB
 	save_buffer16(buf, x->safe_rom, 0x40000);  // 512 KB
+	// FRED-SRAM (save_storage): OS heap incl. patch copy + patch VARS
+	// (gameFrames/readDelayFifo/isLeader). Without it a state clone leaves
+	// the peer running the master's code position against its own patch
+	// data -> GameTalk protocol inconsistency (kMresetModem reboot). The
+	// receiver restores its per-box role (isLeader) after the load.
+	save_int8(buf, gen->save_storage ? 1 : 0);
+	if (gen->save_storage) {
+		save_buffer16(buf, (uint16_t *)gen->save_storage, 0x8000); // 64 KB
+	}
 	save_int8(buf, x->game_sram ? 1 : 0);
 	if (x->game_sram) {
 		uint32_t n = ((x->game_sram_end - x->game_sram_base) >> 1) + 1;
@@ -3660,6 +3693,14 @@ void xband_deserialize(deserialize_buffer *buf, genesis_context *gen)
 	x->uart.baud_div = load_int16(buf);
 	load_buffer16(buf, x->safe_ram, 0x8000);
 	load_buffer16(buf, x->safe_rom, 0x40000);
+	uint8_t has_ss = load_int8(buf);
+	if (has_ss) {
+		if (gen->save_storage) {
+			load_buffer16(buf, (uint16_t *)gen->save_storage, 0x8000);
+		} else {
+			for (uint32_t i = 0; i < 0x8000; i++) (void)load_int16(buf);
+		}
+	}
 	uint8_t has_sram = load_int8(buf);
 	if (has_sram) {
 		uint32_t n = load_int32(buf);
