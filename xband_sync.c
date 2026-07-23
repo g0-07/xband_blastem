@@ -65,6 +65,10 @@ static int xs_find_varblocks(genesis_context *gen, uint32_t *out, int max)
 }
 static int      g_state_sync   = -1;  /* -1 = not yet read from env */
 static int      g_state_synced = 0;
+static unsigned g_clone_count;
+static uint64_t g_last_clone_frame;
+static int      g_wram_diverged;
+static unsigned g_diverge_events;
 static uint64_t g_gt_frames    = 0;   /* frames elapsed since local GameTalk TX began */
 #define XBAND_STATE_SYNC_AT 1800       /* clone ~30 s into GameTalk: past boot/
                                         * EstablishSynch, in the steady doThisVbl
@@ -588,11 +592,36 @@ void xband_sync_tick(void)
 		g_gt_frames = 0;  // restart the interval
 	}
 
-	uint8_t msg[3 + sizeof g_txq];
-	int hlen = sync ? 3 : 2;
+	// Divergence instrument: with state-sync on, both sides append an FNV-1a
+	// hash of 68k work RAM to the barrier header and compare each frame.
+	// This pinpoints divergence ONSET to the exact frame relative to the
+	// last clone (0-2 frames after a clone = the clone itself breaks the
+	// simulation; random mid-interval = residual nondeterminism striking).
+	// Equal, deterministic cost on both sides — no Heisenberg poller.
+	uint32_t wh = 0;
+	if (sync) {
+		genesis_context *gen = (genesis_context *)current_system;
+		if (gen) {
+			const uint8_t *p = (const uint8_t *)gen->work_ram;
+			uint32_t h = 2166136261u;
+			for (uint32_t i = 0; i < 0x10000; i++) {
+				h = (h ^ p[i]) * 16777619u;
+			}
+			wh = h;
+		}
+	}
+
+	uint8_t msg[7 + sizeof g_txq];
+	int hlen = sync ? 7 : 2;
 	msg[0] = (uint8_t)(g_frame_count & 0xFF);
 	msg[1] = (uint8_t)g_txq_n;
-	if (sync) msg[2] = ctl;
+	if (sync) {
+		msg[2] = ctl;
+		msg[3] = (uint8_t)(wh >> 24);
+		msg[4] = (uint8_t)(wh >> 16);
+		msg[5] = (uint8_t)(wh >> 8);
+		msg[6] = (uint8_t)wh;
+	}
 	memcpy(msg + hlen, g_txq, g_txq_n);
 	int total = hlen + (int)g_txq_n;
 	g_tunnel_tx_total += g_txq_n;
@@ -610,13 +639,34 @@ void xband_sync_tick(void)
 	if (send_blob) {
 		xs_send_state_blob();
 		g_state_synced = 1;  // master keeps its own state; clone is one-shot
+		g_clone_count++;
+		g_last_clone_frame = g_frame_count;
 	}
 
-	uint8_t hdr[3];
+	uint8_t hdr[7];
 	if (xs_recv_all(hdr, hlen, "recv-hdr") < 0) return;
 	uint8_t in = hdr[0];
 	uint8_t payload_n = hdr[1];
 	uint8_t in_ctl = sync ? hdr[2] : 0;
+	if (sync) {
+		uint32_t peer_h = ((uint32_t)hdr[3] << 24) | ((uint32_t)hdr[4] << 16)
+		                | ((uint32_t)hdr[5] << 8)  | (uint32_t)hdr[6];
+		int match = (peer_h == wh);
+		if (!match && !g_wram_diverged) {
+			g_wram_diverged = 1;
+			g_diverge_events++;
+			fprintf(stderr, "[xband-statesync] WRAM DIVERGED @frame %llu (%lld frames after clone #%u, event #%u)\n",
+				(unsigned long long)g_frame_count,
+				(long long)(g_frame_count - g_last_clone_frame),
+				g_clone_count, g_diverge_events);
+		} else if (match && g_wram_diverged) {
+			g_wram_diverged = 0;
+			fprintf(stderr, "[xband-statesync] WRAM re-synced @frame %llu (%lld frames after clone #%u)\n",
+				(unsigned long long)g_frame_count,
+				(long long)(g_frame_count - g_last_clone_frame),
+				g_clone_count);
+		}
+	}
 	uint8_t payload[sizeof g_txq];
 	if (payload_n) {
 		if (xs_recv_all(payload, payload_n, "recv-payload") < 0) return;
@@ -626,6 +676,8 @@ void xband_sync_tick(void)
 		// receive + deserialize to become its clone.
 		xs_recv_state_blob();
 		g_state_synced = 1;
+		g_clone_count++;
+		g_last_clone_frame = g_frame_count;
 	}
 	// DOUBLE-BUFFERED, READ-SYNCHRONOUS INGEST: the barrier runs in the
 	// render path at ~line 230, six lines AFTER the VBL read (line 224) —
