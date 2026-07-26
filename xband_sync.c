@@ -69,6 +69,7 @@ static unsigned g_clone_count;
 static uint64_t g_last_clone_frame;
 static int      g_wram_diverged;
 static unsigned g_diverge_events;
+static int32_t  g_game_view_frames;  /* consecutive barriers in game view */
 static uint64_t g_gt_frames    = 0;   /* frames elapsed since local GameTalk TX began */
 #define XBAND_STATE_SYNC_AT 1800       /* clone ~30 s into GameTalk: past boot/
                                         * EstablishSynch, in the steady doThisVbl
@@ -351,6 +352,7 @@ void xband_sync_gt_reset(void)
 	}
 	g_gt_tx_seen = 0;
 	g_gate_dropped = 0;
+	g_game_view_frames = 0;
 }
 
 void xband_sync_release_pending(void)
@@ -486,13 +488,23 @@ static void xs_recv_state_blob(void)
 		genesis_deserialize(&db, gen);
 		uint32_t post_vp[XS_MAX_ANCH];
 		int post_n = xs_find_varblocks(gen, post_vp, XS_MAX_ANCH);
-		int nrest = pre_n < post_n ? pre_n : post_n;
-		if (pre_n != post_n) {
-			fprintf(stderr, "[xband-statesync] WARN: var block count pre=%d post=%d — restoring %d\n",
-				pre_n, post_n, nrest);
+		// Restore strictly by ADDRESS: only blocks that exist at the same
+		// varptr in both scans. Index-mapping corrupted the cloned SRAM
+		// whenever the sets differed (extra GameDB entry on one box shifts
+		// every later index -> wrong bytes written over master's heap).
+		int nrest = 0;
+		for (int i = 0; i < pre_n; i++) {
+			for (int j = 0; j < post_n; j++) {
+				if (post_vp[j] == pre_vp[i]) {
+					memcpy((uint8_t *)gen->save_storage + pre_vp[i], pre_blk[i], XS_VARBLK_SZ);
+					nrest++;
+					break;
+				}
+			}
 		}
-		for (int i = 0; i < nrest; i++) {
-			memcpy((uint8_t *)gen->save_storage + post_vp[i], pre_blk[i], XS_VARBLK_SZ);
+		if (pre_n != post_n || nrest != pre_n) {
+			fprintf(stderr, "[xband-statesync] WARN: var blocks pre=%d post=%d, %d address-matched\n",
+				pre_n, post_n, nrest);
 		}
 		if (u) { u->tx = keep_tx; u->rx = keep_rx; }
 		uint32_t pc = gen->m68k->last_prefetch_address;
@@ -585,8 +597,27 @@ void xband_sync_tick(void)
 	// XBAND_STATE_SYNC_AT frames keeps the accumulated drift below
 	// visibility permanently. The clone rides the frame barrier (<1 frame
 	// on localhost) and lands in the steady doThisVbl run-mode cadence.
+	//
+	// GAME-VIEW GATE: only clone while the box actually runs the game map
+	// (past the ROM switch). "1800 frames after the first GameTalk TX" alone
+	// landed a clone in the OS/EstablishSynch phase when matchmaking took
+	// longer (resume pc=$21F7A0) -> kMresetModem reboot -> the whole session
+	// read as "matchmaking failed". OS phases (matchmaking, EstablishSynch,
+	// returnToOS/rematch dialogs) have view_here=1 -> gate closed; the
+	// clone counter keeps running and fires at the next in-game barrier.
+	// Requiring a 600-frame in-game streak keeps the first clone clear of
+	// the fragile game-boot/SyncoTron handover.
+	if (sync && g_gt_tx_seen) {
+		extern int xband_game_view_active(void);
+		if (xband_game_view_active()) {
+			if (g_game_view_frames < 0xFFFFFF) g_game_view_frames++;
+		} else {
+			g_game_view_frames = 0;
+		}
+	}
 	if (sync && g_mode == XS_MODE_LISTEN
-	    && g_gt_tx_seen && g_gt_frames >= XBAND_STATE_SYNC_AT) {
+	    && g_gt_tx_seen && g_gt_frames >= XBAND_STATE_SYNC_AT
+	    && g_game_view_frames >= 600) {
 		ctl = 1;
 		send_blob = 1;
 		g_gt_frames = 0;  // restart the interval

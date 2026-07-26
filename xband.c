@@ -1657,6 +1657,20 @@ void xband_dump_exec_state(void)
 	fflush(stderr);
 }
 
+// Game-view probe for the state-sync clone gate: 1 while the box runs with
+// the game memory map (view_here clear = past the ROM switch, in actual
+// GameTalk gameplay/menus). 0 in the XBAND OS, matchmaking, EstablishSynch
+// and returnToOS phases — cloning there breaks the protocol (kMresetModem).
+int xband_game_view_active(void)
+{
+	m68k_context *m68k = xband_dbg_m68k;
+	if (!m68k) return 0;
+	genesis_context *gen = m68k->system;
+	xband *x = get_xband(gen);
+	if (!x) return 0;
+	return x->view_here == 0;
+}
+
 // syncOTron breakpoint handler (XBAND_SYNC_BP=1). Fires reliably on every
 // execution of the registered fixed-window syncOTron milestones — the JIT
 // re-applies the breakpoint on every (re)translation (m68k_core.c:1062), so
