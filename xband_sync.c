@@ -312,6 +312,54 @@ static uint8_t  g_txq[255];
 static unsigned g_txq_n;
 static uint8_t  g_pending[255];
 static unsigned g_pending_n;
+
+// CONSTANT FLIGHT TIME. A real line delivers every byte the same time after
+// it was sent. The barrier alone does not: a byte queued just before the
+// barrier reached the peer one frame later, one queued just after it almost
+// two. The patches measure the line latency with polled echoes (sent at
+// arbitrary raster positions, ~2 frames) and then rely on it for the
+// timing-critical syncLock (sent at VBL time, 1 frame): the slave entered run
+// two frames before the master and went dataLate -> lostSync on the first
+// run after every syncOTron (harmless when idle, a permanent desync when a
+// skip button was held on one box during the MK2 logos).
+// Each byte therefore travels with its position inside the sender's barrier
+// interval (0..194, the firmware's own VCnt clock) and is released exactly
+// one frame plus XS_FLIGHT_MARGIN later on the receiver's clock: a flight
+// time between one and two frames, like the modem line the patches were
+// written for. A triple sent in a VBL handler is then read by the peer two
+// VBL handlers later — the latency the patches measure (2) and build their
+// run-start timing on.
+#define XS_PHASES        195
+#define XS_FLIGHT_MARGIN 25
+static uint8_t  g_txq_pos[255];
+static uint8_t  g_barrier_phase;   // VCnt phase at our last barrier
+
+// Received bytes waiting for their release point, oldest first.
+#define XS_FLIGHT_QUEUE 1024
+static uint8_t  g_fq_byte[XS_FLIGHT_QUEUE];
+static uint8_t  g_fq_pos[XS_FLIGHT_QUEUE];   // release position in its interval
+static uint8_t  g_fq_wait[XS_FLIGHT_QUEUE];  // barriers still to pass (0 = this interval)
+static unsigned g_fq_n;
+
+static void xs_fq_release(unsigned k, const char *why);
+
+static uint8_t xs_phase_now(void)
+{
+	genesis_context *gen = (genesis_context *)current_system;
+	if (!gen || !gen->m68k) {
+		return 0;
+	}
+	// same cycle-derived clock as the FRED VCnt registers (xband.c)
+	uint32_t mclk_frame = 3420u * 262u;
+	uint32_t pos = gen->m68k->current_cycle % mclk_frame;
+	return (uint8_t)(((uint64_t)pos * XS_PHASES / mclk_frame + 18) % XS_PHASES);
+}
+
+// Position inside the current barrier interval: 0 right after the barrier.
+static uint8_t xs_pos_now(void)
+{
+	return (uint8_t)((xs_phase_now() + XS_PHASES - g_barrier_phase) % XS_PHASES);
+}
 static uint64_t g_tunnel_tx_total, g_tunnel_rx_total;
 
 int xband_sync_link_up(void)
@@ -355,9 +403,48 @@ void xband_sync_gt_reset(void)
 	g_game_view_frames = 0;
 }
 
+// Diagnostics (XBAND_SYNC_TRACE=1): one line per tunnel event with the frame
+// number, to follow a GameTalk byte from the sender's VBL to the receiver's
+// read. Limited so a long match cannot fill the disk.
+static void xs_trace(const char *what, const uint8_t *bytes, unsigned n)
+{
+	static int enabled = -1;
+	static unsigned lines;
+	if (enabled < 0) {
+		const char *e = getenv("XBAND_SYNC_TRACE");
+		enabled = e && *e == '1';
+	}
+	if (!enabled || !n || lines >= 6000) {
+		return;
+	}
+	lines++;
+	char hex[2 * 48 + 1];
+	unsigned show = n > 48 ? 48 : n;
+	for (unsigned i = 0; i < show; i++) {
+		sprintf(hex + 2 * i, "%02x", bytes[i]);
+	}
+	hex[2 * show] = 0;
+	fprintf(stderr, "[xs-trace] f=%llu %s n=%u %s\n",
+		(unsigned long long)g_frame_count, what, n, hex);
+}
+
 void xband_sync_release_pending(void)
 {
-	g_pending_armed = 1;
+	// kept for the caller in xband.c; release is position-based now
+}
+
+static void xs_fq_release(unsigned k, const char *why)
+{
+	if (!k) {
+		return;
+	}
+	xs_trace(why, g_fq_byte, k);
+	xband_uart_ingest_rx(xband_uart_active(), g_fq_byte, (int)k);
+	g_tunnel_rx_total += k;
+	memmove(g_fq_byte, g_fq_byte + k, g_fq_n - k);
+	memmove(g_fq_pos, g_fq_pos + k, g_fq_n - k);
+	memmove(g_fq_wait, g_fq_wait + k, g_fq_n - k);
+	g_fq_n -= k;
 }
 
 void xband_sync_drain_pending(void)
@@ -368,12 +455,16 @@ void xband_sync_drain_pending(void)
 	// would steal the triple that belongs to the NEXT frame's read,
 	// perpetuating a late/caught cycle until a spin misses the barrier
 	// by scheduler chance -> lostSync.
-	if (g_pending_n && g_pending_armed) {
-		xband_uart_ingest_rx(xband_uart_active(), g_pending, (int)g_pending_n);
-		g_tunnel_rx_total += g_pending_n;
-		g_pending_n = 0;
-		g_pending_armed = 0;
+	// Constant flight time: release, in order, every byte whose release
+	// point in the current interval has been reached. (The old release at
+	// the level-6 vector fetch delivered a VBL-sent triple one frame after
+	// it was sent — a frame earlier than the measured latency.)
+	uint8_t now = xs_pos_now();
+	unsigned k = 0;
+	while (k < g_fq_n && g_fq_wait[k] == 0 && g_fq_pos[k] <= now) {
+		k++;
 	}
+	xs_fq_release(k, "ingest-at-pos");
 }
 
 void xband_sync_queue_tx(unsigned char b)
@@ -384,6 +475,7 @@ void xband_sync_queue_tx(unsigned char b)
 			(unsigned long long)g_gate_dropped);
 	}
 	if (g_txq_n < sizeof g_txq) {
+		g_txq_pos[g_txq_n] = xs_pos_now();
 		g_txq[g_txq_n++] = b;
 	}
 	// Overflow (255 bytes in one frame) cannot happen for GameTalk traffic:
@@ -642,7 +734,7 @@ void xband_sync_tick(void)
 		}
 	}
 
-	uint8_t msg[7 + sizeof g_txq];
+	uint8_t msg[7 + 2 * sizeof g_txq];
 	int hlen = sync ? 7 : 2;
 	msg[0] = (uint8_t)(g_frame_count & 0xFF);
 	msg[1] = (uint8_t)g_txq_n;
@@ -653,8 +745,10 @@ void xband_sync_tick(void)
 		msg[5] = (uint8_t)(wh >> 8);
 		msg[6] = (uint8_t)wh;
 	}
+	xs_trace("send", g_txq, g_txq_n);
 	memcpy(msg + hlen, g_txq, g_txq_n);
-	int total = hlen + (int)g_txq_n;
+	memcpy(msg + hlen + g_txq_n, g_txq_pos, g_txq_n);   // send positions
+	int total = hlen + 2 * (int)g_txq_n;
 	g_tunnel_tx_total += g_txq_n;
 	g_txq_n = 0;
 
@@ -699,8 +793,10 @@ void xband_sync_tick(void)
 		}
 	}
 	uint8_t payload[sizeof g_txq];
+	uint8_t payload_pos[sizeof g_txq];
 	if (payload_n) {
 		if (xs_recv_all(payload, payload_n, "recv-payload") < 0) return;
+		if (xs_recv_all(payload_pos, payload_n, "recv-positions") < 0) return;
 	}
 	if (in_ctl & 1) {
 		// Peer (master) is streaming its full state after the payload —
@@ -730,17 +826,46 @@ void xband_sync_tick(void)
 		g_gate_dropped += payload_n;
 		payload_n = 0;
 	}
-	if (g_pending_n) {
-		// previous barrier's payload not yet drained by a read (firmware
-		// did not run a VBL handler this frame) — force-flush it now so
-		// ordering is preserved before parking the new one.
-		xband_uart_ingest_rx(xband_uart_active(), g_pending, (int)g_pending_n);
-		g_tunnel_rx_total += g_pending_n;
-		g_pending_n = 0;
+	// A new barrier interval starts. Bytes that were due in the interval
+	// just ended but were never read (no UART poll in time) are delivered
+	// now; the others move one interval closer.
+	{
+		unsigned overdue = 0;
+		while (overdue < g_fq_n && g_fq_wait[overdue] == 0) {
+			overdue++;
+		}
+		xs_fq_release(overdue, "ingest-forced");
+		for (unsigned i = 0; i < g_fq_n; i++) {
+			if (g_fq_wait[i]) {
+				g_fq_wait[i]--;
+			}
+		}
 	}
-	memcpy(g_pending, payload, payload_n);
-	g_pending_n = payload_n;
-	g_pending_armed = 0;
+	xs_trace("park", payload, payload_n);
+	for (unsigned i = 0; i < payload_n && g_fq_n < XS_FLIGHT_QUEUE; i++) {
+		// sent at position p of the sender's last interval: due one frame
+		// plus the margin later = position p + margin of THIS interval, or
+		// of the next one when that runs past the barrier
+		unsigned due = (unsigned)payload_pos[i] + XS_FLIGHT_MARGIN;
+		uint8_t wait = due >= XS_PHASES;
+		uint8_t pos = (uint8_t)(due % XS_PHASES);
+		// Bytes are released strictly in order, so a release point must never
+		// lie before its predecessor's (the position clock is not perfectly
+		// monotonic across a barrier): otherwise the later byte would block
+		// the queue behind it.
+		if (g_fq_n) {
+			uint8_t pw = g_fq_wait[g_fq_n - 1], pp = g_fq_pos[g_fq_n - 1];
+			if (wait < pw || (wait == pw && pos < pp)) {
+				wait = pw;
+				pos = pp;
+			}
+		}
+		g_fq_byte[g_fq_n] = payload[i];
+		g_fq_wait[g_fq_n] = wait;
+		g_fq_pos[g_fq_n] = pos;
+		g_fq_n++;
+	}
+	g_barrier_phase = xs_phase_now();
 
 	// Periodic heartbeat log so we can confirm the link is alive without
 	// per-frame spam.

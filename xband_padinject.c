@@ -62,6 +62,9 @@ static volatile int shot_done;
 static volatile uint32_t bp_arm_addr;   /* nonzero -> insert breakpoint at this addr in tick */
 static volatile int bp_hits;            /* how many more hits to log (0 = disabled) */
 static uint32_t bp_active_addr;
+static volatile uint32_t bp_watch_addr; /* work-RAM address dumped (32 bytes) at each hit; 0 = none */
+static volatile int bp_compact;         /* 1 = one line per hit (frame traces) */
+static volatile uint32_t bp_watch2_addr; /* second work-RAM address (2 words), 0 = none */
 
 #ifdef _WIN32
 #  define PAD_SLEEP() Sleep(1)
@@ -158,10 +161,15 @@ static void padinject_serve(int listen_fd)
 						send(fd, "ok\n", 3, 0);
 					}
 				} else if (line[0] == 'b' && line[1] == ' ') {
-					/* "b ADDR [N]" = log all regs on next N executions of ADDR
-					 * to xband-bp.log (default N=1). Serviced in the tick. */
-					unsigned a; int n = 1;
-					if (sscanf(line + 2, "%x %d", &a, &n) >= 1) {
+					/* "b ADDR [N [WATCH]]" = log all regs on next N executions
+					 * of ADDR (default N=1). With WATCH (work-RAM address) each
+					 * hit becomes one compact line: d0, d1 and 32 bytes of RAM
+					 * from WATCH. Log file: xband-bp-<pad port>.log. */
+					unsigned a, w = 0, w2 = 0; int n = 1;
+					if (sscanf(line + 2, "%x %d %x %x", &a, &n, &w, &w2) >= 1) {
+						bp_watch2_addr = w2;
+						bp_watch_addr = w;
+						bp_compact = w != 0;
 						bp_hits = n > 0 ? n : 1;
 						bp_arm_addr = a;
 						inject_ready = 1;
@@ -266,8 +274,26 @@ static void padinject_init(void)
  * execution thread at the trapped instruction. */
 static void xband_bp_handler(m68k_context *ctx, uint32_t address)
 {
-	FILE *bl = fopen("xband-bp.log", "a");
-	if (bl) {
+	char bp_name[48];
+	const char *bp_port = getenv("XBAND_PAD_TCP");
+	snprintf(bp_name, sizeof(bp_name), "xband-bp-%s.log", bp_port && *bp_port ? bp_port : "0");
+	FILE *bl = fopen(bp_name, "a");
+	if (bl && bp_compact) {
+		genesis_context *g = (genesis_context *)ctx->system;
+		fprintf(bl, "%06X cyc=%u d0=%08X d1=%08X ram:", address, ctx->current_cycle,
+			ctx->dregs[0], ctx->dregs[1]);
+		if (g && g->work_ram) {
+			for (int i = 0; i < 16; i++) {
+				fprintf(bl, " %04X", g->work_ram[((bp_watch_addr & 0xFFFF) >> 1) + i]);
+			}
+			if (bp_watch2_addr) {
+				fprintf(bl, " | %04X %04X", g->work_ram[(bp_watch2_addr & 0xFFFF) >> 1],
+					g->work_ram[((bp_watch2_addr & 0xFFFF) >> 1) + 1]);
+			}
+		}
+		fprintf(bl, "\n");
+		fclose(bl);
+	} else if (bl) {
 		fprintf(bl, "PC=%06X hits_left=%d\n", address, bp_hits);
 		for (int i = 0; i < 8; i++) fprintf(bl, " d%d=%08X", i, ctx->dregs[i]);
 		fprintf(bl, "\n");
