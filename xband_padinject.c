@@ -36,6 +36,7 @@
 #include "io.h"
 #include "saves.h"
 #include "genesis.h"
+#include "render.h"
 
 extern system_header *current_system;
 
@@ -55,6 +56,9 @@ static volatile int mem_len;
 static uint8_t mem_data[128];
 static volatile int mem_done;
 static volatile uint32_t reg_a7, reg_pc;
+static char shot_path[512];
+static volatile int shot_req;           /* 1 = tick must hand shot_path to the renderer */
+static volatile int shot_done;
 static volatile uint32_t bp_arm_addr;   /* nonzero -> insert breakpoint at this addr in tick */
 static volatile int bp_hits;            /* how many more hits to log (0 = disabled) */
 static uint32_t bp_active_addr;
@@ -79,7 +83,7 @@ static void padinject_serve(int listen_fd)
 			continue;
 		}
 		fprintf(stderr, "[xband-pad] client connected\n");
-		char line[64];
+		char line[600];
 		int pos = 0;
 		char c;
 		for (;;) {
@@ -148,6 +152,19 @@ static void padinject_serve(int listen_fd)
 						bp_arm_addr = a;
 						inject_ready = 1;
 						send(fd, "armed\n", 6, 0);
+					}
+				} else if (line[0] == 'p' && line[1] == ' ' && line[2]) {
+					/* "p PATH" = save the next rendered frame to PATH (.png or
+					 * .ppm by extension). Replies once the renderer has the
+					 * request; the file appears one frame later. */
+					if (strlen(line + 2) < sizeof(shot_path)) {
+						strcpy(shot_path, line + 2);
+						shot_done = 0; shot_req = 1;
+						inject_ready = 1;
+						while (!shot_done) PAD_SLEEP();
+						send(fd, "ok\n", 3, 0);
+					} else {
+						send(fd, "err path too long\n", 18, 0);
 					}
 				} else if (line[0] == 'g' && !line[1]) {
 					/* "g" = report 68k registers (a7 + resume pc) */
@@ -290,6 +307,12 @@ void xband_padinject_tick(void)
 			current_system->load_state(current_system, QUICK_SAVE_SLOT);
 		}
 		if (plog) { fprintf(plog, "load-state requested\n"); fflush(plog); }
+	}
+	if (shot_req) {
+		shot_req = 0;
+		/* the renderer takes ownership of the string and frees it */
+		render_save_screenshot(strdup(shot_path));
+		shot_done = 1;
 	}
 	if (bp_arm_addr && current_system) {
 		genesis_context *gen = (genesis_context *)current_system;
