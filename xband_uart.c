@@ -295,6 +295,7 @@ static void xband_uart_pump(xband_uart *u)
 				if (b == 0xAE) {
 					if (++u->ae_run >= 3) {
 						u->gt_mode = 1;
+						u->ring = 1;
 						fprintf(stderr, "[xband-uart] GameTalk phase detected (0xAE burst) — TX now rides the lockstep tunnel\n");
 						fflush(stderr);
 					}
@@ -501,6 +502,8 @@ uint8_t xband_uart_read_status2(xband_uart *u)
 	return s;
 }
 
+int xband_log_burst;
+
 void xband_uart_write_control1(xband_uart *u, uint8_t value)
 {
 	u->control1 = value;
@@ -508,13 +511,24 @@ void xband_uart_write_control1(xband_uart *u, uint8_t value)
 	// box is (re)booting: clear the sticky GameTalk mode so ServerTalk TX
 	// goes back to the daemon route (re-login / result upload). gt_mode
 	// re-arms on the next 0xAE burst.
-	if (value & 0x02) {
+	if ((value & 0x02) && u->ring_seen) {
+		// Answering a call that arrived during the waiting game: stay on
+		// the GameTalk route, only re-arm the tunnel ready gate.
+		u->ring_seen = 0;
+		u->ring = 0;
+		u->ae_run = 0;
+		xband_log_burst = 600;
+		fprintf(stderr, "[xband-uart] firmware reset while answering a call — staying in GameTalk mode\n");
+		fflush(stderr);
+		xband_sync_gt_reset();
+	} else if (value & 0x02) {
 		if (u->gt_mode) {
 			fprintf(stderr, "[xband-uart] firmware reset — leaving GameTalk mode (TX back to daemon)\n");
 			fflush(stderr);
 		}
 		u->gt_mode = 0;
 		u->ae_run = 0;
+		u->ring = 0;
 		xband_sync_gt_reset(); // re-arm the tunnel ready gate for a rematch
 	}
 	if (trace_active())

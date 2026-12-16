@@ -115,6 +115,20 @@ static void padinject_serve(int listen_fd)
 						out[o++] = '\n';
 						send(fd, out, o, 0);
 					}
+				} else if (line[0] == 'f' && line[1] == ' ') {
+					/* "f ADDR LEN" = read the XBAND cartridge's own 64 KB SRAM
+					 * (FRED internal RAM: OS databases, patch code, zero page) */
+					unsigned a; int l;
+					if (sscanf(line + 2, "%x %d", &a, &l) == 2 && l > 0 && l <= (int)sizeof(mem_data)) {
+						mem_addr = a; mem_len = l; mem_done = 0; mem_req = 5;
+						inject_ready = 1;
+						while (!mem_done) PAD_SLEEP();
+						char out[2*sizeof(mem_data) + 2];
+						int o = 0;
+						for (int i = 0; i < l; i++) o += sprintf(out + o, "%02X", mem_data[i]);
+						out[o++] = '\n';
+						send(fd, out, o, 0);
+					}
 				} else if (line[0] == 'z' && line[1] == ' ') {
 					/* "z ADDR LEN" = read Z80 RAM ($A00000-window offset) */
 					unsigned a; int l;
@@ -326,6 +340,15 @@ void xband_padinject_tick(void)
 		genesis_context *gen = (genesis_context *)current_system;
 		reg_a7 = gen->m68k ? gen->m68k->aregs[7] : 0;
 		reg_pc = gen->m68k ? gen->m68k->last_prefetch_address : 0;
+		mem_req = 0;
+		mem_done = 1;
+	} else if (mem_req == 5) {
+		genesis_context *gen = (genesis_context *)current_system;
+		uint16_t *ss = (uint16_t *)gen->save_storage;
+		for (int i = 0; i < mem_len; i++) {
+			uint32_t a = (mem_addr + i) & 0xFFFF;
+			mem_data[i] = !ss ? 0 : (a & 1) ? (uint8_t)(ss[a >> 1] & 0xFF) : (uint8_t)(ss[a >> 1] >> 8);
+		}
 		mem_req = 0;
 		mem_done = 1;
 	} else if (mem_req == 4) {

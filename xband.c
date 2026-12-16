@@ -889,6 +889,7 @@ static void xband_apply_soft(genesis_context *gen)
 #define HERE_EXCEPTION_PUSH 2
 #define HERE_ASSERT_UNWIND  3
 
+static uint16_t xband_patch_data(xband *x, genesis_context *gen, int vec);
 static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char *why)
 {
 	xband *x = gen->extra;
@@ -938,7 +939,8 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	{
 		static const char *mode_names[] = {"deassert", "assert", "push", "assert-unwind"};
 		static int hit_log = 0;
-		if (view_changed || hit_log < 120) {
+		if (view_changed || hit_log < 120 || xband_log_burst > 0) {
+			if (xband_log_burst > 0) xband_log_burst--;
 			hit_log++;
 			fprintf(stderr, "[xband-here] %s depth %d->%d view %d->%d latch %d->%d (%s) kill=$%02X ctl=$%02X pc=$%06X\n",
 				mode_names[mode & 3], prev_depth, x->here_depth,
@@ -1039,6 +1041,19 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 		if (gen->m68k) {
 			m68k_invalidate_code_range(gen->m68k, 0, 0x3BC000);
 		}
+		// diagnostics: what the game will actually fetch at each patch point
+		static int ovl_log;
+		uint16_t en = x->regs[KENBLL_OFF] | ((uint16_t)(x->regs[KENBLH_OFF] & 0x07) << 8);
+		if (!new_view && x->game_cart && en && ovl_log < 40) {
+			ovl_log++;
+			fprintf(stderr, "[xband-ovl] entering game view, vec_en=$%03X\n", en);
+			for (int v = 0; v < 11; v++) {
+				fprintf(stderr, "[xband-ovl]   V%-2d active=%d addr=$%06X off=$%06X cart=$%04X orig=$%04X want=$%04X\n",
+					v, x->overlay_active[v], x->overlay_addr[v], x->overlay_off[v] << 1,
+					x->game_cart[x->overlay_off[v]], x->overlay_orig[v], xband_patch_data(x, gen, v));
+			}
+			fflush(stderr);
+		}
 	}
 }
 
@@ -1124,6 +1139,24 @@ static void xband_trace_dtab_write(xband *x, m68k_context *m68k,
 		x->here_latch, x->control, x->view_here,
 		m68k->last_prefetch_address);
 	fflush(stderr);
+}
+
+// The OS writes the XBAND SRAM through its own mapping (base 0 / $200000);
+// the same bytes are executed later through the fixed window at $3C0000
+// (installed patch code). If already-translated fixed-window code changes
+// that way — a patch installed a SECOND time in one session lands at a
+// slightly different heap offset — arm the bounded flush done at the next
+// kEnFixedInternal rise. Without this the JIT kept executing the previous
+// install's code (waiting game -> match start: hook handler ran stale
+// single-player code -> wild jump).
+static void xband_mark_fixed_alias_dirty(xband *x, m68k_context *m68k, uint32_t address)
+{
+	uint32_t alias = 0x3C0000 | (address & 0xFFFE);
+	if (xband_code_flagged(m68k, alias)) {
+		x->fixed_code_dirty = 1;
+		if (alias < x->fixed_dirty_lo) x->fixed_dirty_lo = alias;
+		if (alias > x->fixed_dirty_hi) x->fixed_dirty_hi = alias;
+	}
 }
 
 static void *xband_write_b(uint32_t address, void *context, uint8_t value)
@@ -1213,6 +1246,9 @@ static void *xband_write_b(uint32_t address, void *context, uint8_t value)
 				fflush(stderr);
 			}
 			xband_trace_dtab_write(x, m68k, address, value, 1);
+			if (old != value) {
+				xband_mark_fixed_alias_dirty(x, m68k, address);
+			}
 			if (old != value && xband_code_flagged(m68k, address)) {
 				static int collision_logged;
 				if (collision_logged < 24) {
@@ -1296,6 +1332,9 @@ static void *xband_write_w(uint32_t address, void *context, uint16_t value)
 			*lo = value;
 			*hi = value >> 8;
 			xband_trace_dtab_write(x, m68k, address, value, 1);
+			if (oldlo != (uint8_t)value || oldhi != (uint8_t)(value >> 8)) {
+				xband_mark_fixed_alias_dirty(x, m68k, address);
+			}
 			if ((oldlo != (uint8_t)value || oldhi != (uint8_t)(value >> 8))
 			    && xband_code_flagged(m68k, address)) {
 				static int collision_logged;
@@ -1970,6 +2009,14 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 		if (!trans) {
 			trans = 0xFE; // canonical magicAddr when registers unset
 		}
+		if (xband_log_burst > 0 && address >= 0x80 && address < 0xC0 && !(address & 2)) {
+			// diagnostics: TRAP vector fetches (patch hooks firing)
+			uint16_t *ssv = (uint16_t *)gen->save_storage;
+			fprintf(stderr, "[xband-trapvec] fetch vec $%02X (TRAP #%u) ss=$%04X%04X view=%d latch=%d kill=$%02X ctl=$%02X pc=$%06X\n",
+				address, (address - 0x80) >> 2, ssv[address >> 1], ssv[(address >> 1) + 1],
+				x->view_here, x->here_latch, x->kill, x->control, m68k->last_prefetch_address);
+			fflush(stderr);
+		}
 		if ((address & ~1u) == (trans & ~1u)) {
 			xband_trans_addr_hit(gen, "transAddr data access");
 		}
@@ -2190,6 +2237,13 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 			static int vlog = 0;
 			uint16_t *ss = (uint16_t *)gen->save_storage;
 			uint32_t vv = ((uint32_t)ss[0x78 >> 1] << 16) | ss[0x7A >> 1];
+			static uint32_t burst_vv;
+			if (xband_log_burst > 0 && vv != burst_vv) {
+				burst_vv = vv;
+				fprintf(stderr, "[xband-vbl78] (burst) vector $78 = $%08X (view=%d ctl=$%02X kill=$%02X)\n",
+					vv, x->view_here, x->control, x->kill);
+				fflush(stderr);
+			}
 			if (vlog < 6 || (vv & 0xFF0000)) {
 				if (vlog < 40) {
 					vlog++;
@@ -2374,6 +2428,15 @@ static inline uint32_t fred_off(uint32_t address) { return address & 0x1FE; }
 
 static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 {
+	if (address < 0x3BFE00 && (address & 0x1FE) == 0x19E) {
+		static int wr_log;
+		if (wr_log < 12) {
+			wr_log++;
+			fprintf(stderr, "[xband-19e] WRITE $%06X <- $%02X (pc=$%06X)\n", address, value,
+				((m68k_context *)context)->last_prefetch_address);
+			fflush(stderr);
+		}
+	}
 	m68k_context *m68k = context;
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
@@ -2556,6 +2619,15 @@ static void *xband_reg_write_b(uint32_t address, void *context, uint8_t value)
 			                     offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF)) {
 				xband_sync_patch_overlays(gen);
 				xband_recompute_mempointers(gen);
+			} else if (offset == KVTABLE_L_OFF || offset == KVTABLE_H_OFF) {
+				// The real chip reads the replacement word from the SRAM table
+				// on every fetch; our game_cart overlays are a snapshot. A patch
+				// installed a second time in one session (waiting game -> match,
+				// rematch) gets its table at the same address, so this write
+				// carries the SAME value — but the table CONTENT was rewritten
+				// after the snapshot. Re-read it; the patch writes the base as
+				// its last step before entering the cart.
+				xband_sync_patch_overlays(gen);
 			}
 			if (patch_trace_active() && (patch_changed || vtable_changed)) {
 				if (offset < 44) {
@@ -2743,6 +2815,40 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 				return (uint8_t)(svc >> 1);
 			}
 			return (frame_pos / 3420 >= 224) ? 1 : 0;
+		}
+		if (reg_off == 0x19E) {
+			// diagnostics: who reads the modem ring register, and what value
+			static int rd_log;
+			if (rd_log < 12) {
+				rd_log++;
+				fprintf(stderr, "[xband-19e] read $%06X -> reg=$%02X ring=%d (pc=$%06X view=%d)\n",
+					address, x->regs[reg_off / 2], x->uart.ring, m68k->last_prefetch_address, x->view_here);
+				fflush(stderr);
+			}
+		}
+		static int ring_emu = -1;
+		if (ring_emu < 0) {
+			// XBAND_RING_EMU=0 switches the ring indicator off (diagnostics).
+			const char *e = getenv("XBAND_RING_EMU");
+			ring_emu = (e && *e == '0') ? 0 : 1;
+		}
+		if (ring_emu && reg_off == 0x19E && (address & 1)) {   // $3BC19F (fred_off drops bit 0)
+			// Rockwell modem register $0F, bit 3 = ring indicator. There is
+			// no phone line; the peer's connect-token burst is the ring.
+			static uint8_t ring_logged;
+			if (x->uart.ring) {
+				x->uart.ring_seen = 1;
+			}
+			if (x->uart.ring && !ring_logged) {
+				ring_logged = 1;
+				fprintf(stderr, "[xband-ring] ring indicator read as set (pc=$%06X view=%d)\n",
+					m68k->last_prefetch_address, x->view_here);
+				fflush(stderr);
+			}
+			if (!x->uart.ring) {
+				ring_logged = 0;
+			}
+			return (uint8_t)((x->regs[offset] & ~0x08) | (x->uart.ring ? 0x08 : 0x00));
 		}
 		if (offset < XBAND_REGS) {
 			dprintf("Regsister read: %X\n", address);
@@ -3213,8 +3319,9 @@ void xband_dump_state(uint32_t fault_addr)
 			uint32_t a = ((uint32_t)x->regs[v*4+0] << 1)
 			           | ((uint32_t)x->regs[v*4+1] << 9)
 			           | ((uint32_t)(x->regs[v*4+2] & 0x7F) << 17);
-			fprintf(stderr, "    V%-2d -> $%06X (regs %02X.%02X.%02X)\n", v, a,
-			        x->regs[v*4+0], x->regs[v*4+1], x->regs[v*4+2]);
+			fprintf(stderr, "    V%-2d -> $%06X (regs %02X.%02X.%02X) overlay active=%d cart=$%04X\n", v, a,
+			        x->regs[v*4+0], x->regs[v*4+1], x->regs[v*4+2], x->overlay_active[v],
+			        x->game_cart ? x->game_cart[x->overlay_off[v]] : 0);
 		}
 	}
 	// Dump the 11 TRAP-replacement words at vtable in save_storage (the

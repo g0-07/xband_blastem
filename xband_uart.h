@@ -78,9 +78,23 @@ typedef struct xband_uart {
 	uint8_t  gt_mode;
 	// Consecutive-0xAE counter for the burst detector.
 	uint8_t  ae_run;
+	// Modem ring indicator: set when the peer's connect-token burst arrives,
+	// cleared by kMresetModem. Game patches poll it during the "play while we
+	// search for an opponent" game (btst #3,$3BC19F) and hand back to the OS
+	// to answer the call.
+	uint8_t  ring;
+	// The game saw the ring and is handing back to the OS, which answers at
+	// once (PatchDB.c kRingDetected -> _DoSlavePeerConnect "goto AnswerCall")
+	// but resets the modem on the way (RestoreSegaOS -> _PInit). That reset
+	// must not drop the GameTalk route: the connect token already went by.
+	uint8_t  ring_seen;
 	// Latch mirror, set by xband.c (no longer used for TX routing).
 	uint8_t  tunnel_tx;
 } xband_uart;
+
+// Diagnostics: while > 0, the quota-limited key traces in xband.c log again
+// (armed when a call is answered, to compare that start with a normal one).
+extern int xband_log_burst;
 
 /* Lifecycle. xband_uart_open returns 0 on success.
  * If tcp_port < 0, the bridge is disabled (registers still emulated, just
