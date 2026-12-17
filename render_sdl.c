@@ -1703,10 +1703,10 @@ void render_framebuffer_updated(uint8_t which, int width)
 	// to wall-clock 60 Hz (or whatever env-var says).
 	{
 		static double next_frame_us = 0;
-		static int hz_cached = -1;
+		static double hz_cached = -1;
 		if (hz_cached < 0) {
 			const char *e = getenv("XBAND_FRAME_LIMIT_HZ");
-			hz_cached = (e && *e) ? atoi(e) : 0;
+			hz_cached = (e && *e) ? atof(e) : 0;
 		}
 		if (hz_cached > 0) {
 			Uint64 now_perf = SDL_GetPerformanceCounter();
@@ -1720,8 +1720,16 @@ void render_framebuffer_updated(uint8_t which, int width)
 				// clock jumped (e.g. paused), resync
 				next_frame_us = now_us;
 			} else if (next_frame_us > now_us) {
+				// Sleep coarsely, then wait out the last stretch exactly: a
+				// whole-millisecond SDL_Delay alone presents frames unevenly,
+				// which shows as judder in scrolling games (NBA Jam).
 				double sleep_us = next_frame_us - now_us;
-				SDL_Delay((Uint32)(sleep_us / 1000.0));
+				if (sleep_us > 2000.0) {
+					SDL_Delay((Uint32)(sleep_us / 1000.0) - 1);
+				}
+				do {
+					now_us = (double)SDL_GetPerformanceCounter() * 1000000.0 / (double)freq;
+				} while (now_us < next_frame_us);
 			}
 		}
 	}

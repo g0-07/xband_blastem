@@ -517,7 +517,7 @@ int main(int argc, char ** argv)
 	// captures exactly what the box did before the fault. User env still wins.
 	if (xband_second || xband_diag) {
 		if (!getenv("SDL_AUDIODRIVER"))      putenv("SDL_AUDIODRIVER=dummy");
-		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=60");
+		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=59.922743");   /* NTSC Genesis */
 	}
 	if (xband_diag) {
 		if (!getenv("XBAND_UART_TRACE"))  putenv("XBAND_UART_TRACE=1");
