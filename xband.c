@@ -1996,7 +1996,19 @@ static uint16_t xband_read_w(uint32_t address, void *context)
 	genesis_context *gen = m68k->system;
 	xband *x = get_xband(gen);
 	xband_dbg_m68k = m68k;
-	xband_vbl_unmask = (!x->view_here && x->uart.gt_mode && xband_sync_link_up()) ? 1 : 0;
+	{
+		/* Opt-in only (XBAND_VBL_UNMASK=1, Sensible Soccer experiments): taking
+		 * the VBL at imask 6 is impossible on a real 68000. Left on for all
+		 * games it re-entered MK1's VBL at line 224 while its handler still ran;
+		 * VBL and HBL share the save slot $FADC, so the outer RTE then popped a
+		 * return address as SR (trace bit set -> OS crash, ~1 in 4 matches). */
+		static int unmask_opt = -1;
+		if (unmask_opt < 0) {
+			const char *e = getenv("XBAND_VBL_UNMASK");
+			unmask_opt = (e && *e && *e != '0') ? 1 : 0;
+		}
+		xband_vbl_unmask = (unmask_opt && !x->view_here && x->uart.gt_mode && xband_sync_link_up()) ? 1 : 0;
+	}
 	// Arm syncOTron breakpoints once (XBAND_SYNC_BP=1). Done here (not at
 	// init) because we need the live m68k_context and the fixed-window
 	// addresses only matter once the patch is running.

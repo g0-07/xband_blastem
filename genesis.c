@@ -389,6 +389,26 @@ static void adjust_int_cycle(m68k_context * context, vdp_context * v_context)
 	}*/
 	
 	if (context->status & M68K_STATUS_TRACE || context->trace_pending) {
+		static uint8_t trace_logged;
+		if (!trace_logged && (context->status & M68K_STATUS_TRACE) && gen->work_ram) {
+			/* games never trace: dump the stack below A7, which still holds the
+			 * popped exception frame and the handler's saved registers */
+			trace_logged = 1;
+			uint32_t a7 = context->aregs[7];
+			fprintf(stderr, "[xband-trace-bit] T set: SR=$%02X.. pc~$%06X A7=$%08X\n  A7-64..A7+16:",
+				context->status, context->last_prefetch_address, a7);
+			for (int i = -64; i < 16; i += 2) {
+				uint32_t a = (a7 + i) & 0xFFFF;
+				if ((a7 & 0xFF0000) == 0xFF0000) {
+					fprintf(stderr, "%s%04X", ((i + 64) % 16) ? " " : "\n   ", gen->work_ram[a >> 1]);
+				}
+			}
+			fprintf(stderr, "\n  D: %08X %08X %08X %08X %08X %08X %08X %08X\n  A: %08X %08X %08X %08X %08X %08X %08X\n",
+				context->dregs[0], context->dregs[1], context->dregs[2], context->dregs[3],
+				context->dregs[4], context->dregs[5], context->dregs[6], context->dregs[7],
+				context->aregs[0], context->aregs[1], context->aregs[2], context->aregs[3],
+				context->aregs[4], context->aregs[5], context->aregs[6]);
+		}
 		context->target_cycle = context->current_cycle;
 		return;
 	}
@@ -559,6 +579,20 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 	//printf("Set sync cycle to: %d @ %d, vcounter: %d, hslot: %d\n", context->sync_cycle, context->current_cycle, v_context->vcounter, v_context->hslot);
 	if (context->int_ack) {
 		//printf("acknowledging %d @ %d:%d, vcounter: %d, hslot: %d\n", context->int_ack, context->current_cycle, v_context->cycles, v_context->vcounter, v_context->hslot);
+		{
+			/* MK1 diagnosis: VBL ($372) and HBL ($38E) share the save slot $FADC
+			 * and the private stack ending at $FBE0; an HBL taken while A7 is on
+			 * that stack means it nested inside the VBL */
+			static int nest_logs;
+			uint32_t a7 = context->aregs[7] & 0xFFFFFF;
+			if ((context->int_ack == 4 || context->int_ack == 6) && a7 >= 0xFFFA00 && a7 < 0xFFFBE0 && nest_logs < 40 && gen->work_ram) {
+				nest_logs++;
+				uint16_t *w = gen->work_ram;
+				fprintf(stderr, "[xband-int-nest] level %d taken on the shared private stack: A7=$%06X frame SR=$%04X PC=$%04X%04X $FADC=$%04X%04X line=%d\n",
+					context->int_ack, a7, w[(a7 & 0xFFFF) >> 1], w[((a7 + 2) & 0xFFFF) >> 1], w[((a7 + 4) & 0xFFFF) >> 1],
+					w[0xFADC >> 1], w[0xFADE >> 1], v_context->vcounter);
+			}
+		}
 		vdp_int_ack(v_context);
 		context->int_ack = 0;
 	}
