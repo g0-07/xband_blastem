@@ -580,17 +580,22 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 	if (context->int_ack) {
 		//printf("acknowledging %d @ %d:%d, vcounter: %d, hslot: %d\n", context->int_ack, context->current_cycle, v_context->cycles, v_context->vcounter, v_context->hslot);
 		{
-			/* MK1 diagnosis: VBL ($372) and HBL ($38E) share the save slot $FADC
-			 * and the private stack ending at $FBE0; an HBL taken while A7 is on
-			 * that stack means it nested inside the VBL */
-			static int nest_logs;
+			/* An interrupt taken although the interrupted code's mask blocked
+			 * its level is impossible on a 68000. MK1 crashed from exactly that
+			 * (the VBL re-entered while its handler ran; xband_vbl_unmask).
+			 * The frame the CPU just pushed is at A7: SR, then PC. */
+			static int masked_logs;
+			extern uint8_t xband_vbl_unmask;
 			uint32_t a7 = context->aregs[7] & 0xFFFFFF;
-			if ((context->int_ack == 4 || context->int_ack == 6) && a7 >= 0xFFFA00 && a7 < 0xFFFBE0 && nest_logs < 40 && gen->work_ram) {
-				nest_logs++;
+			if ((a7 & 0xFF0000) == 0xFF0000 && gen->work_ram && masked_logs < 20 && !xband_vbl_unmask) {
 				uint16_t *w = gen->work_ram;
-				fprintf(stderr, "[xband-int-nest] level %d taken on the shared private stack: A7=$%06X frame SR=$%04X PC=$%04X%04X $FADC=$%04X%04X line=%d\n",
-					context->int_ack, a7, w[(a7 & 0xFFFF) >> 1], w[((a7 + 2) & 0xFFFF) >> 1], w[((a7 + 4) & 0xFFFF) >> 1],
-					w[0xFADC >> 1], w[0xFADE >> 1], v_context->vcounter);
+				uint16_t frame_sr = w[(a7 & 0xFFFF) >> 1];
+				if ((frame_sr & 0x0700) >> 8 >= context->int_ack && context->int_ack < 7) {
+					masked_logs++;
+					fprintf(stderr, "[xband-int-masked] level %d taken at mask %d: A7=$%06X frame SR=$%04X PC=$%04X%04X line=%d\n",
+						context->int_ack, (frame_sr >> 8) & 7, a7, frame_sr,
+						w[((a7 + 2) & 0xFFFF) >> 1], w[((a7 + 4) & 0xFFFF) >> 1], v_context->vcounter);
+				}
 			}
 		}
 		vdp_int_ack(v_context);
