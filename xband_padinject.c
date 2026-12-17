@@ -296,6 +296,24 @@ static void padinject_init(void)
  * execution thread at the trapped instruction. */
 static void xband_bp_handler(m68k_context *ctx, uint32_t address)
 {
+	/* XBAND_BP_IF_ZERO=HEXADDR: only log (and count) hits while the work-RAM
+	 * long at that address is 0 — e.g. a stack-restore reading a cleared slot */
+	{
+		static int cond_init;
+		static uint32_t cond_addr;
+		if (!cond_init) {
+			const char *e = getenv("XBAND_BP_IF_ZERO");
+			cond_addr = e && *e ? (uint32_t)strtoul(e, NULL, 16) : 0;
+			cond_init = 1;
+		}
+		genesis_context *cg = (genesis_context *)ctx->system;
+		if (cond_addr && cg && cg->work_ram) {
+			uint32_t a = (cond_addr & 0xFFFF) >> 1;
+			if (cg->work_ram[a] || cg->work_ram[(a + 1) & 0x7FFF]) {
+				return;
+			}
+		}
+	}
 	char bp_name[48];
 	const char *bp_port = getenv("XBAND_PAD_TCP");
 	snprintf(bp_name, sizeof(bp_name), "xband-bp-%s.log", bp_port && *bp_port ? bp_port : "0");
