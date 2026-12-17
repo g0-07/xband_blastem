@@ -130,6 +130,9 @@ static char     g_dial_host[64];
 static int      g_dial_port   = 0;
 static uint64_t g_frame_count = 0;
 static double   g_last_log_due = 0;
+#define XS_MAX_LEAD 12             // frames, see xs_lead()
+static int      g_bridge_mode;       // XBAND_SYNC_BRIDGE, see xs_try_greeting()
+static int      g_bridge_lead  = -1; // told by the bridge, -1 = not bridged
 
 #ifdef _WIN32
 static int g_wsa_started = 0;
@@ -219,6 +222,11 @@ void xband_sync_init(void)
 {
 	const char *listen_env = getenv("XBAND_SYNC_LISTEN");
 	const char *dial_env   = getenv("XBAND_SYNC_DIAL");
+	const char *bridge_env = getenv("XBAND_SYNC_BRIDGE");
+	if (bridge_env && *bridge_env) {
+		g_bridge_mode = 1;
+		listen_env = bridge_env;
+	}
 	if (!listen_env && !dial_env) {
 		g_mode = XS_MODE_OFF;
 		fprintf(stderr, "[xband-sync] disabled (no XBAND_SYNC_LISTEN / XBAND_SYNC_DIAL)\n");
@@ -247,6 +255,44 @@ void xband_sync_init(void)
 		g_dial_host, g_dial_port);
 }
 
+/* BRIDGE MODE (XBAND_SYNC_BRIDGE=port): the peer runs on another PC. Our own
+ * xband-bridge connects here, and once it has a link to the other player's
+ * bridge it sends 'X' 'L' lead 0 and from then on carries the lockstep
+ * messages. Until those four bytes are here the emulation runs free. */
+static xs_sock  g_greet_sock = XS_INVALID;
+static uint8_t  g_greet[4];
+static int      g_greet_n;
+
+static void xs_start_peer(xs_sock c, const char *how);
+static void xs_line_clear(void);
+
+static void xs_try_greeting(void)
+{
+	while (g_greet_n < 4) {
+		int n = recv(g_greet_sock, (char *)g_greet + g_greet_n, 4 - g_greet_n, 0);
+		if (n > 0) { g_greet_n += n; continue; }
+#ifdef _WIN32
+		int wait = n < 0 && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+		int wait = n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR);
+#endif
+		if (wait) return;
+		xs_close(g_greet_sock);       /* the bridge gave up on this one */
+		g_greet_sock = XS_INVALID;
+		return;
+	}
+	xs_sock c = g_greet_sock;
+	g_greet_sock = XS_INVALID;
+	if (g_greet[0] != 'X' || g_greet[1] != 'L' || g_greet[2] > XS_MAX_LEAD) {
+		fprintf(stderr, "[xband-sync] bad greeting from the bridge\n");
+		xs_close(c);
+		return;
+	}
+	g_bridge_lead = g_greet[2];
+	xs_start_peer(c, "bridge linked");
+	fprintf(stderr, "[xband-sync] remote peer, lead %d frame(s)\n", g_bridge_lead);
+}
+
 static void xs_try_accept(void)
 {
 	struct sockaddr_in peer;
@@ -257,7 +303,28 @@ static void xs_try_accept(void)
 #endif
 	xs_sock c = accept(g_listen, (struct sockaddr *)&peer, &peer_len);
 	if (c == XS_INVALID) return; // EWOULDBLOCK — try next tick
+	if (g_bridge_mode) {
+		/* a newer connection replaces one that never became a game */
+		if (g_greet_sock != XS_INVALID) xs_close(g_greet_sock);
+		xs_set_nonblock(c);
+		g_greet_sock = c;
+		g_greet_n = 0;
+		return;
+	}
+	xs_start_peer(c, "peer accepted");
+}
+
+static void xs_start_peer(xs_sock c, const char *how)
+{
 	xs_set_blocking(c);
+	/* A peer that stopped answering (paused, PC asleep) must not freeze this
+	 * window for good. A dead line ends sooner: the bridge closes it. */
+#ifdef _WIN32
+	DWORD patience = 30000;
+#else
+	struct timeval patience = {30, 0};
+#endif
+	setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&patience, sizeof(patience));
 	// TCP_NODELAY: we send 1-byte heartbeats; Nagle would batch them up to
 	// 40ms with TCP small-packet timer, which is the very latency we're
 	// trying to eliminate.
@@ -265,7 +332,8 @@ static void xs_try_accept(void)
 	setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
 	g_peer = c;
 	g_frame_count = 0;
-	fprintf(stderr, "[xband-sync] peer accepted, phase-lock active\n");
+	xs_line_clear();
+	fprintf(stderr, "[xband-sync] %s, phase-lock active\n", how);
 }
 
 static void xs_try_dial(void)
@@ -343,6 +411,26 @@ static int xs_flight_margin(void)   // XBAND_SYNC_FLIGHT_MARGIN overrides (0..19
 	return m;
 }
 #define XS_FLIGHT_MARGIN (xs_flight_margin())
+
+// DISTANCE. Between two PCs the peer's message of this frame cannot be here
+// yet. With a lead of D frames each side works with the message its peer sent
+// D frames ago: the emulation never waits as long as the real one-way time
+// (jitter included) stays below D frames, and both games still see exactly the
+// same line, whose flight time is D frames longer.
+// The bridge measures the line and tells us D (see xs_try_greeting);
+// XBAND_SYNC_LEAD=D sets it for two directly coupled instances.
+static int xs_lead(void)
+{
+	static int d = -1;
+	if (g_bridge_lead >= 0) return g_bridge_lead;
+	if (d < 0) {
+		const char *e = getenv("XBAND_SYNC_LEAD");
+		d = e && *e ? atoi(e) : 0;
+		if (d < 0 || d > XS_MAX_LEAD) d = 0;
+		if (d) fprintf(stderr, "[xband-sync] lead %d frame(s): line flight time %d.13 frames\n", d, d + 1);
+	}
+	return d;
+}
 static uint8_t  g_txq_pos[255];
 static uint8_t  g_barrier_phase;   // VCnt phase at our last barrier
 
@@ -354,6 +442,12 @@ static uint8_t  g_fq_wait[XS_FLIGHT_QUEUE];  // barriers still to pass (0 = this
 static unsigned g_fq_n;
 
 static void xs_fq_release(unsigned k, const char *why);
+
+static void xs_line_clear(void)   // a new call: nothing of the last one is in flight
+{
+	g_txq_n = g_fq_n = 0;
+	g_barrier_phase = 0;
+}
 
 static uint8_t xs_phase_now(void)
 {
@@ -674,7 +768,10 @@ void xband_sync_tick(void)
 	// stagger re-introduces the offset after boot, so boot alignment alone
 	// is insufficient. Reverted; see xband_docs/sensi_patch.md §16-17.)
 	if (g_peer == XS_INVALID) {
-		if (g_mode == XS_MODE_LISTEN) xs_try_accept();
+		if (g_mode == XS_MODE_LISTEN) {
+			xs_try_accept();
+			if (g_greet_sock != XS_INVALID) xs_try_greeting();
+		}
 		else if (g_mode == XS_MODE_DIAL) xs_try_dial();
 		if (g_peer == XS_INVALID) return; // still waiting — skip sync this frame
 	}
@@ -780,8 +877,9 @@ void xband_sync_tick(void)
 		g_last_clone_frame = g_frame_count;
 	}
 
-	uint8_t hdr[7];
-	if (xs_recv_all(hdr, hlen, "recv-hdr") < 0) return;
+	uint8_t hdr[7] = {0};
+	if (g_frame_count > (uint64_t)xs_lead()
+	    && xs_recv_all(hdr, hlen, "recv-hdr") < 0) return;
 	uint8_t in = hdr[0];
 	uint8_t payload_n = hdr[1];
 	uint8_t in_ctl = sync ? hdr[2] : 0;
@@ -888,7 +986,7 @@ void xband_sync_tick(void)
 		xband_dump_exec_state();
 		fprintf(stderr, "[xband-sync] frame %llu, peer=%u (delta=%d) tunnel tx=%llu rx=%llu\n",
 			(unsigned long long)g_frame_count, (unsigned)in,
-			(int)((int8_t)((int)(g_frame_count & 0xFF) - (int)in)),
+			(int)((int8_t)((int)(g_frame_count & 0xFF) - (int)in - xs_lead())),
 			(unsigned long long)g_tunnel_tx_total,
 			(unsigned long long)g_tunnel_rx_total);
 		g_last_log_due = now + 5.0;

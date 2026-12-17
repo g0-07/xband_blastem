@@ -2531,20 +2531,15 @@ static void xb_launch_selected(void)
 	putenv(env_savedir);
 	/* Batch-parity wire timing (the validated two-blastem setup): no BlastEm-side
 	 * RX throttle — the daemon paces the GameTalk stream itself; the default 240 B/s
-	 * here would double-throttle and break the 0xAE/EstablishSynch timing. Plus the
-	 * VBL phase-lock tunnel between two local instances: Player 1 listens, Player 2
-	 * dials. Accept is non-blocking and the dial is deferred/tolerant, so a lone or
-	 * remote-matched instance simply runs unlocked. */
+	 * here would double-throttle and break the 0xAE/EstablishSynch timing. */
 	putenv("XBAND_UART_RX_BYTES_PER_SEC=0");
 	// Real hardware never hands a cold-booting game zeroed work RAM (power-on
 	// garbage / XBAND-OS leftovers). SSF2's early-VBL guard ($A5FA) depends on
 	// it — see genesis.c ram-init.
 	putenv("XBAND_RAM_INIT_RANDOM=1");
-	if (xb_slot == 0) {
-		putenv("XBAND_SYNC_LISTEN=5900");
-	} else {
-		putenv("XBAND_SYNC_DIAL=127.0.0.1:5900");
-	}
+	/* Frame lock with the opponent, carried by the bridge: the same way whether
+	 * he sits at another PC or plays in the second window here. */
+	putenv(xb_slot == 0 ? "XBAND_SYNC_BRIDGE=5910" : "XBAND_SYNC_BRIDGE=5911");
 
 	char *fw   = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
 	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_games[xb_sel_game].file);

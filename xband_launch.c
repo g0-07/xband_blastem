@@ -16,21 +16,24 @@ int xband_write_daemon_config(const char *cfg_path, const char *server_addr, int
 		fprintf(stderr, "[xband-launch] cannot write config %s\n", cfg_path);
 		return 1;
 	}
+	const char *lockstep = getenv("XBAND_SYNC_BRIDGE");
 	/* Matches xband_bridge internal/config schema (sessions/server/peer). */
 	fprintf(f,
 		"sessions:\n"
 		"  - name: blastem\n"
 		"    serial: tcp:127.0.0.1:%d\n"
 		"    baud: 2400\n"
+		"%s%s\n"
 		"server:\n"
 		"  matchmaking: %s\n"
 		"peer:\n"
 		"  listen: auto\n"
+		"  relay: auto\n"		/* direct if possible, else via the server */
 		"  stun:\n"
-		"    enabled: false\n"
-		"  turn:\n"
-		"    enabled: false\n",
-		uart_port, server_addr);
+		"    enabled: true\n",
+		uart_port,
+		lockstep && *lockstep ? "    lockstep: 127.0.0.1:" : "", lockstep ? lockstep : "",
+		server_addr);
 	fclose(f);
 	return 0;
 }
