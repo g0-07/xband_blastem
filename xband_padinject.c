@@ -37,6 +37,7 @@
 #include "saves.h"
 #include "genesis.h"
 #include "render.h"
+#include "xband_sync.h"
 
 extern system_header *current_system;
 
@@ -59,6 +60,10 @@ static volatile uint32_t reg_a7, reg_pc;
 static char shot_path[512];
 static volatile int shot_req;           /* 1 = tick must hand shot_path to the renderer */
 static volatile int shot_done;
+/* "P FRAME PATH": save the picture of lockstep frame FRAME (both boxes save
+ * the same frame); 0 = no frame-exact shot pending. */
+static char frame_shot_path[512];
+static volatile unsigned long long frame_shot_at;
 static volatile uint32_t bp_arm_addr;   /* nonzero -> insert breakpoint at this addr in tick */
 static volatile int bp_hits;            /* how many more hits to log (0 = disabled) */
 static uint32_t bp_active_addr;
@@ -174,6 +179,23 @@ static void padinject_serve(int listen_fd)
 						bp_arm_addr = a;
 						inject_ready = 1;
 						send(fd, "armed\n", 6, 0);
+					}
+				} else if (line[0] == 'F' && !line[1]) {
+					/* "F" = current lockstep frame number */
+					char out[32];
+					int len = snprintf(out, sizeof out, "%llu\n", xband_sync_frame());
+					send(fd, out, len, 0);
+				} else if (line[0] == 'P' && line[1] == ' ') {
+					/* "P FRAME PATH" = save the picture of lockstep frame FRAME;
+					 * replies at once, the file appears once the frame is drawn */
+					unsigned long long at;
+					char path[512];
+					if (sscanf(line + 2, "%llu %511s", &at, path) == 2) {
+						strcpy(frame_shot_path, path);
+						frame_shot_at = at;
+						send(fd, "armed\n", 6, 0);
+					} else {
+						send(fd, "err\n", 4, 0);
 					}
 				} else if (line[0] == 'p' && line[1] == ' ' && line[2]) {
 					/* "p PATH" = save the next rendered frame to PATH (.png or
@@ -347,6 +369,10 @@ void xband_padinject_tick(void)
 			current_system->load_state(current_system, QUICK_SAVE_SLOT);
 		}
 		if (plog) { fprintf(plog, "load-state requested\n"); fflush(plog); }
+	}
+	if (frame_shot_at && xband_sync_frame() >= frame_shot_at) {
+		frame_shot_at = 0;
+		render_save_screenshot(strdup(frame_shot_path));
 	}
 	if (shot_req) {
 		shot_req = 0;

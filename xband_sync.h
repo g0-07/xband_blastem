@@ -36,6 +36,10 @@ void xband_sync_init(void);
 void xband_sync_tick(void);
 void xband_sync_close(void);
 
+/* Lockstep frame number: equal on both boxes while linked (delta=0). Used
+ * by the pad channel for frame-exact screenshots of both boxes. */
+unsigned long long xband_sync_frame(void);
+
 /* ---- GameTalk tunnel ----
  *
  * The per-frame barrier message also carries the UART bytes the firmware

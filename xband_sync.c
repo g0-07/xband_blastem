@@ -902,3 +902,8 @@ void xband_sync_close(void)
 #endif
 	g_mode = XS_MODE_OFF;
 }
+
+unsigned long long xband_sync_frame(void)
+{
+	return (unsigned long long)g_frame_count;
+}
