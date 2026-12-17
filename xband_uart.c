@@ -196,19 +196,18 @@ static double xb_tx_period_seconds = 0.0; // 0 = unset; computed lazily
 
 double xband_emu_seconds(void);   // xband.c
 
-// Clock of the 2400-baud transmit gate. Default: wall-clock time. A VBL
-// handler, which BlastEm runs in a fraction of a millisecond, then gets only
-// one or two bytes out per frame: MK1 (OS GameTalk, 3-byte packets) spreads
-// every packet over two frames and runs online at HALF SPEED (measured).
-// XBAND_UART_TX_EMUCLOCK=1 paces in emulated time instead (full packet per
-// frame) — but MK1 then falls back to the OS early (kForce); not yet the
-// default until that is understood and MK2/SSF2 are re-validated.
+// Clock of the 2400-baud transmit gate: EMULATED time, with the Rockwell's
+// 4-byte transmit FIFO. In wall-clock time a VBL handler (which BlastEm runs
+// in a fraction of a millisecond) got only one or two bytes out per frame:
+// MK1 (OS GameTalk, 3-byte packets) ran online at half speed and NHL 95's
+// slave fell into GameTalk error recoveries and drifted apart.
+// XBAND_UART_TX_EMUCLOCK=0 restores the old wall-clock, one-byte gate.
 static double tx_clock(void)
 {
 	static int wall = -1;
 	if (wall < 0) {
 		const char *e = getenv("XBAND_UART_TX_EMUCLOCK");
-		wall = !(e && *e == '1');
+		wall = e && *e == '0';
 	}
 	if (!wall) {
 		double t = xband_emu_seconds();
@@ -498,7 +497,7 @@ uint8_t xband_uart_read_status1(xband_uart *u)
 	static int tx_depth = -1;
 	if (tx_depth < 0) {
 		const char *e = getenv("XBAND_UART_TX_EMUCLOCK");
-		tx_depth = (e && *e == '1') ? 4 : 1;
+		tx_depth = (e && *e == '0') ? 1 : 4;
 	}
 	int tx_busy = tx_period > 0
 		&& (u->tx_busy_until - tx_clock()) > (tx_depth - 1) * tx_period;
