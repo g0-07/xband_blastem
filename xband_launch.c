@@ -152,6 +152,20 @@ int xband_relaunch(const char *exe_path, const char *game_path, const char *firm
 	return 0;
 }
 
+void xband_open_folder(const char *path)
+{
+	char cmd[1100];
+	snprintf(cmd, sizeof(cmd), "explorer.exe \"%s\"", path);
+	STARTUPINFOA si;
+	PROCESS_INFORMATION pi;
+	memset(&si, 0, sizeof(si));
+	si.cb = sizeof(si);
+	if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+	}
+}
+
 #else /* POSIX */
 #include <unistd.h>
 #include <signal.h>
@@ -180,6 +194,14 @@ void xband_launch_shutdown(void)
 	if (g_daemon_pid) {
 		kill(g_daemon_pid, SIGTERM);
 		g_daemon_pid = 0;
+	}
+}
+
+void xband_open_folder(const char *path)
+{
+	if (fork() == 0) {
+		execlp("xdg-open", "xdg-open", path, (char *)NULL);
+		_exit(127);
 	}
 }
 

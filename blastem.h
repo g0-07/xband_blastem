@@ -19,6 +19,8 @@ void reload_media(void);
 void lockon_media(char *lock_on_path);
 void set_lockon_media(char *lock_on_path);
 void init_system_with_media(const char *path, system_type force_stype);
+//Reads a ROM (plain, SMD or inside a ZIP), returns its size or 0; caller frees *dst
+uint32_t load_rom(const char *filename, void **dst, system_type *stype);
 void apply_updated_config(void);
 const system_media *current_media(void);
 

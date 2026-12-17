@@ -21,6 +21,7 @@
 #include "../controller_info.h"
 #include "../bindings.h"
 #include "../xband_launch.h"
+#include "../zlib/zlib.h"
 
 static struct nk_context *context;
 static struct rawfb_context *fb_context;
@@ -2370,18 +2371,95 @@ ui_image *load_ui_image(char *name)
 /* ==== XBAND release: curated game picker ================================== */
 
 #define XBAND_MAX_GAMES 64
-static char *xb_game_file[XBAND_MAX_GAMES];   /* rom filename inside roms/ */
-static char *xb_game_title[XBAND_MAX_GAMES];  /* display title */
+typedef struct {
+	char     *title;
+	char     *file;     /* name inside roms/ to start; NULL = ROM not found */
+	uint32_t size, crc; /* identity of the ROM (crc 0: go by file name only) */
+} xb_game;
+static xb_game xb_games[XBAND_MAX_GAMES];
 static int   xb_num_games = -1;               /* -1 = not yet loaded */
+static int   xb_num_found = 0;
 static int   xb_sel_game = 0;
 static int   xb_slot = 0;                     /* 0 = Player 1, 1 = Player 2 */
 static char  xb_server[128];
+static char  xb_server_default[128];          /* from xband.cfg */
 static uint8_t xb_server_init;
+static char  xb_version[64];
 
 static char *xb_exe_path(const char *rel)      /* rel begins with PATH_SEP */
 {
 	char *dir = get_exe_dir();
 	return alloc_concat(dir ? dir : ".", rel);
+}
+
+/* First line of a small text file next to the exe, without line end. */
+static void xb_read_line(const char *rel, char *out, size_t out_size)
+{
+	char *path = xb_exe_path(rel);
+	FILE *f = fopen(path, "r");
+	free(path);
+	out[0] = 0;
+	if (!f) return;
+	if (!fgets(out, out_size, f)) out[0] = 0;
+	fclose(f);
+	out[strcspn(out, "\r\n")] = 0;
+}
+
+/* Players bring their own ROMs under any file name (.bin/.md/.gen/.smd/.zip):
+ * recognise them by content. */
+static void xb_scan_roms(void)
+{
+	static const char *exts[] = {"bin", "md", "gen", "smd", "zip"};
+	char *dir = xb_exe_path(PATH_SEP "roms");
+	size_t num = 0;
+	dir_entry *list = get_dir_list(dir, &num);
+	for (int g = 0; g < xb_num_games; g++) {
+		if (xb_games[g].crc) {
+			free(xb_games[g].file);
+			xb_games[g].file = NULL;
+		}
+	}
+	for (size_t i = 0; i < num; i++) {
+		if (list[i].is_dir) continue;
+		char *ext = path_extension(list[i].name);
+		uint8_t known = 0;
+		for (size_t e = 0; ext && e < sizeof(exts)/sizeof(*exts); e++) {
+			known |= !strcasecmp(ext, exts[e]);
+		}
+		free(ext);
+		if (!known) continue;
+		char const *parts[] = {dir, PATH_SEP, list[i].name};
+		char *path = alloc_concat_m(3, parts);
+		FILE *f = fopen(path, "rb");
+		long fsize = f ? file_size(f) : 0;
+		if (f) fclose(f);
+		void *rom = NULL;
+		uint32_t size = 0;
+		if (fsize >= 64 * 1024 && fsize <= 16 * 1024 * 1024) {
+			size = load_rom(path, &rom, NULL);
+		}
+		free(path);
+		for (int g = 0; rom && g < xb_num_games; g++) {
+			/* zip entries come padded to a power of two */
+			if (xb_games[g].crc && !xb_games[g].file && size >= xb_games[g].size
+				&& crc32(crc32(0, NULL, 0), rom, xb_games[g].size) == xb_games[g].crc) {
+				xb_games[g].file = strdup(list[i].name);
+			}
+		}
+		free(rom);
+	}
+	if (list) free_dir_list(list, num);
+	free(dir);
+	xb_num_found = 0;
+	for (int g = 0; g < xb_num_games; g++) {
+		xb_num_found += xb_games[g].file != NULL;
+		fprintf(stderr, "[xband-launch] %s: %s\n", xb_games[g].title, xb_games[g].file ? xb_games[g].file : "ROM not found");
+	}
+	/* never leave a game selected that cannot be started if another can */
+	for (int g = 0; xb_num_found && !xb_games[xb_sel_game].file && g < xb_num_games; g++) {
+		if (xb_games[g].file) xb_sel_game = g;
+	}
+	fprintf(stderr, "[xband-launch] %d of %d games, selected: %s\n", xb_num_found, xb_num_games, xb_games[xb_sel_game].title);
 }
 
 static void xb_load_games(void)
@@ -2392,21 +2470,29 @@ static void xb_load_games(void)
 	free(path);
 	if (!f) return;
 	char line[512];
-	/* format per line: <romfile><TAB or |><Display Title>; # and blank skipped */
+	/* <romfile><TAB><Display Title>[<TAB><size><TAB><crc32 hex>]; # and blank
+	 * lines skipped. Without size and crc the file name alone counts. */
 	while (xb_num_games < XBAND_MAX_GAMES && fgets(line, sizeof(line), f)) {
-		char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
+		line[strcspn(line, "\r\n")] = 0;
 		if (line[0] == 0 || line[0] == '#') continue;
-		char *sep = strpbrk(line, "\t|");
-		char *title;
-		if (sep) { *sep = 0; title = sep + 1; while (*title == ' ' || *title == '\t') title++; }
-		else title = line;
-		char *file = line; while (*file == ' ') file++;
-		if (!*file) continue;
-		xb_game_file[xb_num_games] = strdup(file);
-		xb_game_title[xb_num_games] = strdup(*title ? title : file);
-		xb_num_games++;
+		char *file = strtok(line, "\t|");
+		char *title = strtok(NULL, "\t|");
+		char *size = strtok(NULL, "\t|");
+		char *crc = strtok(NULL, "\t|");
+		if (!file) continue;
+		xb_game *g = xb_games + xb_num_games++;
+		memset(g, 0, sizeof(*g));
+		g->title = strdup(title ? title : file);
+		if (size && crc) {
+			g->size = strtoul(size, NULL, 10);
+			g->crc = strtoul(crc, NULL, 16);
+		} else {
+			g->file = strdup(file);
+		}
 	}
 	fclose(f);
+	xb_read_line(PATH_SEP "version.txt", xb_version, sizeof(xb_version));
+	xb_scan_roms();
 }
 
 /* true if this is an XBAND release layout (roms/games.txt bundled next to exe) */
@@ -2421,9 +2507,12 @@ static void xb_launch_selected(void)
 	char slotc = '1' + xb_slot;
 	int uart_port = 5800 + xb_slot;
 
-	/* Remember the entered server for next launch. */
+	/* Remember the server only when the player chose his own: otherwise a newer
+	 * package with another default would keep using the old address. (The former
+	 * key "server" was always written, so it says nothing about a choice.) */
 	config_dirty = 1;
-	config = tern_insert_path(config, "xband\0server\0", (tern_val){.ptrval = strdup(xb_server)}, TVAL_PTR);
+	config = tern_insert_path(config, "xband\0own_server\0",
+		(tern_val){.ptrval = strdup(strcmp(xb_server, xb_server_default) ? xb_server : "")}, TVAL_PTR);
 
 	/* Relaunch into a FRESH process via the CLI cold-start path
 	 * (`blastem -o <game> <firmware>`) instead of loading the game here with
@@ -2451,9 +2540,6 @@ static void xb_launch_selected(void)
 	// garbage / XBAND-OS leftovers). SSF2's early-VBL guard ($A5FA) depends on
 	// it — see genesis.c ram-init.
 	putenv("XBAND_RAM_INIT_RANDOM=1");
-	// TEMP diagnostic (SSF2 campaign): dump regs+stack at first translation
-	// inside the wild-jump death zone. Remove once the culprit is found.
-	putenv("XBAND_TRAP_ZONE=33E00,34100");
 	if (xb_slot == 0) {
 		putenv("XBAND_SYNC_LISTEN=5900");
 	} else {
@@ -2461,7 +2547,7 @@ static void xb_launch_selected(void)
 	}
 
 	char *fw   = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
-	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
+	char *gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_games[xb_sel_game].file);
 	char *game = xb_exe_path(gamerel);
 	free(gamerel);
 	char *exe  = xb_exe_path(PATH_SEP "blastem"
@@ -2478,7 +2564,7 @@ static void xb_launch_selected(void)
 	}
 	/* Relaunch failed — fall back to in-process load so the user isn't stuck. */
 	fw   = xb_exe_path(PATH_SEP "firmware" PATH_SEP "FredSerial15.BIN");
-	gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_game_file[xb_sel_game]);
+	gamerel = alloc_concat(PATH_SEP "roms" PATH_SEP, xb_games[xb_sel_game].file);
 	game = xb_exe_path(gamerel);
 	free(gamerel);
 	set_lockon_media(game);
@@ -2490,59 +2576,83 @@ static void xb_launch_selected(void)
 
 void view_xband_home(struct nk_context *context)
 {
+	static const struct nk_color gold = {242, 183, 10, 255}, dim = {120, 120, 120, 255};
 	if (!xb_server_init) {
-		/* 1) per-user persisted value wins */
-		char *s = tern_find_path_default(config, "xband\0server\0",
+		/* bundled default (line "addr" or "server=addr"), then the player's own */
+		char line[160];
+		xb_read_line(PATH_SEP "xband.cfg", line, sizeof(line));
+		char *eq = strchr(line, '=');
+		char *def = eq ? eq + 1 : line;
+		snprintf(xb_server_default, sizeof(xb_server_default), "%s", *def ? def : "127.0.0.1:57676");
+		char *own = tern_find_path_default(config, "xband\0own_server\0",
 			(tern_val){.ptrval = NULL}, TVAL_PTR).ptrval;
-		static char filebuf[128];
-		if (!s || !*s) {
-			/* 2) bundled default from xband.cfg next to the exe (line "addr" or "server=addr") */
-			char *cfgp = xb_exe_path(PATH_SEP "xband.cfg");
-			FILE *cf = fopen(cfgp, "r");
-			free(cfgp);
-			if (cf) {
-				if (fgets(filebuf, sizeof(filebuf), cf)) {
-					char *nl = strpbrk(filebuf, "\r\n"); if (nl) *nl = 0;
-					char *eq = strchr(filebuf, '=');
-					s = eq ? eq + 1 : filebuf;
-				}
-				fclose(cf);
-			}
-		}
-		if (!s || !*s) s = "127.0.0.1:57676"; /* 3) fallback */
-		strncpy(xb_server, s, sizeof(xb_server) - 1);
+		snprintf(xb_server, sizeof(xb_server), "%s", own && *own ? own : xb_server_default);
 		xb_server_init = 1;
 	}
 	uint32_t width = render_width();
 	uint32_t height = render_height();
-	if (nk_begin(context, "XBAND", nk_rect(0, 0, width, height), 0)) {
-		nk_layout_row_dynamic(context, context->style.font->height * 1.5f, 1);
-		nk_label(context, "X B A N D  -  Select a game", NK_TEXT_CENTERED);
+	float fh = context->style.font->height;
+	xb_game *sel = xb_games + xb_sel_game;
+	if (nk_begin(context, "XBAND", nk_rect(0, 0, width, height), NK_WINDOW_NO_SCROLLBAR)) {
+		static const float title_row[] = {0.25f, 0.75f};
+		nk_layout_row(context, NK_DYNAMIC, fh * 1.3f, 2, title_row);
+		nk_label_colored(context, "X B A N D", NK_TEXT_LEFT, gold);
+		nk_label_colored(context, xb_version, NK_TEXT_RIGHT, dim);
 
-		nk_layout_row_static(context, height - context->style.font->height * 9, width - 60, 1);
-		if (nk_group_begin(context, "Games", NK_WINDOW_BORDER)) {
-			nk_layout_row_static(context, context->style.font->height * 1.5f, width - 100, 1);
-			for (int i = 0; i < xb_num_games; i++) {
-				int selected = (i == xb_sel_game);
-				nk_selectable_label(context, xb_game_title[i], NK_TEXT_ALIGN_LEFT, &selected);
+		/* two columns, so that all games are visible without scrolling */
+		/* (drawn in list order: the keyboard/gamepad focus starts on the first
+		 * selectable one, which must be the one xb_scan_roms chose) */
+		nk_layout_row_dynamic(context, fh * 1.35f, 2);
+		for (int i = 0; i < xb_num_games; i++) {
+			if (xb_games[i].file) {
+				int selected = i == xb_sel_game;
+				nk_selectable_label(context, xb_games[i].title, NK_TEXT_ALIGN_LEFT, &selected);
 				if (selected) xb_sel_game = i;
+			} else {
+				nk_label_colored(context, xb_games[i].title, NK_TEXT_LEFT, dim);
 			}
-			nk_group_end(context);
 		}
 
-		nk_layout_row_dynamic(context, context->style.font->height * 1.75f, 2);
-		nk_label(context, "Server:", NK_TEXT_LEFT);
-		uint32_t slen = strlen(xb_server);
+		nk_layout_row_dynamic(context, fh * 1.3f, 1);
+		char status[128];
+		if (!xb_num_found) {
+			nk_label_colored(context, "No game found. Put your ROMs into the \"roms\" folder.", NK_TEXT_CENTERED, gold);
+		} else {
+			snprintf(status, sizeof(status), xb_num_found == xb_num_games ? "All %d games found"
+				: "%d of %d games found, grey = ROM missing", xb_num_found, xb_num_games);
+			nk_label_colored(context, status, NK_TEXT_CENTERED, dim);
+		}
+		nk_layout_row_dynamic(context, fh * 1.5f, 3);
+		if (nk_button_label(context, "ROM folder")) {
+			char *dir = xb_exe_path(PATH_SEP "roms");
+			xband_open_folder(dir);
+			free(dir);
+		}
+		if (nk_button_label(context, "Search again")) {
+			xb_scan_roms();
+			sel = xb_games + xb_sel_game;
+		}
+		if (nk_button_label(context, "Controls")) {
+			push_view(view_settings);
+		}
+
+		nk_layout_row_dynamic(context, fh * 1.5f, 2);
+		nk_label(context, "XBAND server:", NK_TEXT_LEFT);
+		int slen = strlen(xb_server);
 		nk_edit_string(context, NK_EDIT_SIMPLE, xb_server, &slen, sizeof(xb_server) - 1, nk_filter_ascii);
 		xb_server[slen] = 0;
 
-		nk_layout_row_dynamic(context, context->style.font->height * 1.75f, 2);
-		if (nk_option_label(context, "Player 1", xb_slot == 0)) xb_slot = 0;
-		if (nk_option_label(context, "Player 2", xb_slot == 1)) xb_slot = 1;
+		nk_layout_row_dynamic(context, fh * 1.3f, 1);
+		nk_checkbox_label(context, " This is the second player on this PC", &xb_slot);
 
-		nk_layout_row_dynamic(context, context->style.font->height * 2, 1);
-		if (nk_button_label(context, "Play") && xb_num_games > 0) {
-			xb_launch_selected();
+		nk_layout_row_dynamic(context, fh * 1.9f, 1);
+		if (sel->file) {
+			snprintf(status, sizeof(status), "Play %s", sel->title);
+			if (nk_button_label(context, status)) {
+				xb_launch_selected();
+			}
+		} else {
+			nk_label_colored(context, "Choose a game to play", NK_TEXT_CENTERED, dim);
 		}
 		nk_end(context);
 	}

@@ -47,4 +47,7 @@ int xband_relaunch(const char *exe_path, const char *game_path, const char *firm
  */
 int xband_second_instance(void);
 
+/* Show a folder in the system's file manager. */
+void xband_open_folder(const char *path);
+
 #endif /* XBAND_LAUNCH_H_ */
