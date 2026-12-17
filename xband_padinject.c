@@ -370,6 +370,31 @@ void xband_padinject_tick(void)
 		}
 		if (plog) { fprintf(plog, "load-state requested\n"); fflush(plog); }
 	}
+	{
+		/* XBAND_WATCH=HEXADDR: log once per frame when the work-RAM long at
+		 * that address changes, with the frame and the last fetch address
+		 * (diagnosis of overwritten game variables). */
+		static int watch_init;
+		static uint32_t watch_addr, watch_last;
+		static int watch_logs;
+		if (!watch_init) {
+			const char *e = getenv("XBAND_WATCH");
+			watch_addr = e && *e ? (uint32_t)strtoul(e, NULL, 16) : 0;
+			watch_init = 1;
+		}
+		genesis_context *wg = (genesis_context *)current_system;
+		if (watch_addr && wg && wg->work_ram && wg->m68k && watch_logs < 400) {
+			uint32_t a = (watch_addr & 0xFFFF) >> 1;
+			uint32_t v = ((uint32_t)wg->work_ram[a] << 16) | wg->work_ram[(a + 1) & 0x7FFF];
+			if (v != watch_last) {
+				fprintf(stderr, "[xband-watch] $%06X: %08X -> %08X at frame %llu lpf=$%06X\n",
+					watch_addr, watch_last, v, xband_sync_frame(),
+					wg->m68k->last_prefetch_address);
+				watch_last = v;
+				watch_logs++;
+			}
+		}
+	}
 	if (frame_shot_at && xband_sync_frame() >= frame_shot_at) {
 		frame_shot_at = 0;
 		render_save_screenshot(strdup(frame_shot_path));
