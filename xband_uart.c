@@ -492,7 +492,16 @@ uint8_t xband_uart_read_status1(xband_uart *u)
 	// txFull = FIFO actually full OR shift register still busy from the last
 	// write. The busy-timer is what gates firmware emit rate to 2400 baud.
 	double tx_period = xb_tx_period();
-	int tx_busy = tx_period > 0 && tx_clock() < u->tx_busy_until;
+	// With the emulated clock the gate models the Rockwell's 4-byte transmit
+	// FIFO (kFIFOLENGTH, _PInit) draining at 2400 baud: txFull only once 4
+	// bytes are waiting. Wall-clock mode keeps the old one-byte gate.
+	static int tx_depth = -1;
+	if (tx_depth < 0) {
+		const char *e = getenv("XBAND_UART_TX_EMUCLOCK");
+		tx_depth = (e && *e == '1') ? 4 : 1;
+	}
+	int tx_busy = tx_period > 0
+		&& (u->tx_busy_until - tx_clock()) > (tx_depth - 1) * tx_period;
 	if (fifo_full(&u->tx) || tx_busy) s |= UART_S1_TX_FULL;
 	if (fifo_empty(&u->tx) && !tx_busy) s |= UART_S1_TX_EMPTY;
 	if (u->overrun) {
