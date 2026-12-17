@@ -1984,7 +1984,10 @@ genesis_context *alloc_init_genesis(rom_info *rom, void *main_rom, void *lock_on
 	if (getenv("XBAND_RAM_INIT_RANDOM") ||
 	    !strcmp("random", tern_find_path_default(config, "system\0ram_init\0", (tern_val){.ptrval = "zero"}, TVAL_PTR).ptrval))
 	{
-		srand(time(NULL));
+		// XBAND_RAM_INIT_SEED: the same "power-on garbage" on several boxes
+		// (diagnosis: does a game read RAM it never initialised?)
+		const char *ram_seed = getenv("XBAND_RAM_INIT_SEED");
+		srand(ram_seed ? (unsigned)strtoul(ram_seed, NULL, 0) : (unsigned)time(NULL));
 		for (int i = 0; i < RAM_WORDS; i++)
 		{
 			gen->work_ram[i] = rand();
