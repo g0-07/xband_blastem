@@ -898,6 +898,7 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	case HERE_EXCEPTION_PUSH:
 	case HERE_ASSERT:
 		if (x->here_depth < 7) {
+			x->view_at_depth[x->here_depth] = x->view_here;
 			x->here_depth++;
 		}
 		break;
@@ -926,8 +927,17 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	// when the committed ctl has kRomHi — ReadGameID's kill=$00 return hit
 	// at ctl=$12 (kRomHi=0) stays on the OS map (see mode table above).
 	uint8_t new_view = x->view_here;
-	if (mode == HERE_ASSERT || mode == HERE_ASSERT_UNWIND) {
+	if (mode == HERE_ASSERT) {
 		new_view = 1;
+	} else if (mode == HERE_ASSERT_UNWIND) {
+		// kill=$05 (goaway1 "came from HERE"): return to the level that was
+		// interrupted, in ITS memory view. That is the OS map when an OS
+		// context was interrupted, but the game map when the interrupted
+		// level is a ghosted Line-A/TRAP handler (DecExcept push keeps the
+		// game view): SSF2's VBL hitting a Line-A hook handler nests 1->2,
+		// and forcing the OS map on the way back left the handler running
+		// on the OS map -> OS swapper -> kForce (the "F5" fight-start reset).
+		new_view = prev_depth > 0 ? x->view_at_depth[prev_depth - 1] : 1;
 	} else if (mode == HERE_DEASSERT && (x->control & BIT_ROM_HI)) {
 		new_view = 0;
 	}
@@ -939,7 +949,12 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 	{
 		static const char *mode_names[] = {"deassert", "assert", "push", "assert-unwind"};
 		static int hit_log = 0;
-		if (view_changed || hit_log < 120 || xband_log_burst > 0) {
+		static int log_all = -1;    // XBAND_HERE_LOG_ALL=1: every transition (depth forensics)
+		if (log_all < 0) {
+			const char *e = getenv("XBAND_HERE_LOG_ALL");
+			log_all = e && *e == '1';
+		}
+		if (log_all || view_changed || hit_log < 120 || xband_log_burst > 0) {
 			if (xband_log_burst > 0) xband_log_burst--;
 			hit_log++;
 			fprintf(stderr, "[xband-here] %s depth %d->%d view %d->%d latch %d->%d (%s) kill=$%02X ctl=$%02X pc=$%06X\n",

@@ -61,6 +61,9 @@ typedef struct {
 	// (depth 0 -> 1, mapos/returnToOS); assert=0 switches back to the game
 	// view when the depth unwinds to 0 (mapgame, goaway).
 	uint8_t view_here;
+	// Memory view of each HERE level, saved when a deeper level is entered
+	// (push/assert) and restored when kill=$05 unwinds back to it.
+	uint8_t view_at_depth[8];
 	// Game-time RX pacing: the GameTalk SyncoTron measures the VCnt at
 	// which each byte ARRIVES — on hardware the 2400-baud UART delivers
 	// ~4 bytes per video frame on a fixed clock. Our TCP pump fills the
