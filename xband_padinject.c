@@ -64,6 +64,8 @@ static volatile int shot_done;
  * the same frame); 0 = no frame-exact shot pending. */
 static char frame_shot_path[512];
 static volatile unsigned long long frame_shot_at;
+static volatile int frame_shot_count;    /* consecutive frames still to save */
+static int frame_shot_index;
 /* "M FRAME PATH": dump the 64 KB work RAM at lockstep frame FRAME */
 static char frame_ram_path[512];
 static volatile unsigned long long frame_ram_at;
@@ -202,12 +204,16 @@ static void padinject_serve(int listen_fd)
 						send(fd, "err\n", 4, 0);
 					}
 				} else if (line[0] == 'P' && line[1] == ' ') {
-					/* "P FRAME PATH" = save the picture of lockstep frame FRAME;
-					 * replies at once, the file appears once the frame is drawn */
+					/* "P FRAME PATH [COUNT]" = save the picture of lockstep frame
+					 * FRAME; replies at once, the file appears once the frame is
+					 * drawn. With COUNT that many frames in a row: PATH.0.png ... */
 					unsigned long long at;
+					int count = 0;
 					char path[512];
-					if (sscanf(line + 2, "%llu %511s", &at, path) == 2) {
+					if (sscanf(line + 2, "%llu %511s %d", &at, path, &count) >= 2) {
 						strcpy(frame_shot_path, path);
+						frame_shot_index = 0;
+						frame_shot_count = count;
 						frame_shot_at = at;
 						send(fd, "armed\n", 6, 0);
 					} else {
@@ -443,8 +449,15 @@ void xband_padinject_tick(void)
 		}
 	}
 	if (frame_shot_at && xband_sync_frame() >= frame_shot_at) {
-		frame_shot_at = 0;
-		render_save_screenshot(strdup(frame_shot_path));
+		if (frame_shot_count > 0) {
+			char path[540];
+			snprintf(path, sizeof path, "%s.%d.png", frame_shot_path, frame_shot_index++);
+			if (!--frame_shot_count) frame_shot_at = 0;
+			render_save_screenshot(strdup(path));
+		} else {
+			frame_shot_at = 0;
+			render_save_screenshot(strdup(frame_shot_path));
+		}
 	}
 	if (shot_req) {
 		shot_req = 0;
