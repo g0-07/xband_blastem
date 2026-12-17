@@ -699,6 +699,8 @@ static void update_control(genesis_context *gen, uint8_t value)
 	// post-mapgame routing experiment that caused crashes.)
 }
 
+static void xband_dump_here_ring(void);
+
 static void update_kill(genesis_context *gen, uint8_t value)
 {
 	xband *x = gen->extra;
@@ -719,6 +721,7 @@ static void update_kill(genesis_context *gen, uint8_t value)
 		if ((lpf & 0xFFF000) == 0xFFE000 || (lpf & 0xFF0000) == 0xFF0000) {
 			uint32_t a7 = m->aregs[7];
 			uint8_t *wr = (uint8_t *)gen->work_ram;
+			xband_dump_here_ring();
 			fprintf(stderr, "[xband-crash] kForce from swapper lpf=$%06X A7=$%06X — supervisor stack (exception frame):\n", lpf, a7);
 			for (int i = 0; i < 32; i += 2) {
 				uint32_t aa = (a7 + i) & 0xFFFF;
@@ -890,6 +893,23 @@ static void xband_apply_soft(genesis_context *gen)
 #define HERE_ASSERT_UNWIND  3
 
 static uint16_t xband_patch_data(xband *x, genesis_context *gen, int vec);
+
+// Last HERE transitions, kept in memory (printing each one slows the
+// emulator enough to change what wall-clock driven tests run into) and
+// dumped when the crash swapper forces the box back to the OS.
+#define HERE_RING 64
+static char here_ring[HERE_RING][160];
+static unsigned here_ring_n;
+
+static void xband_dump_here_ring(void)
+{
+	unsigned n = here_ring_n < HERE_RING ? here_ring_n : HERE_RING;
+	fprintf(stderr, "[xband-here-ring] last %u HERE transitions (oldest first):\n", n);
+	for (unsigned i = here_ring_n - n; i < here_ring_n; i++) {
+		fprintf(stderr, "  %s", here_ring[i % HERE_RING]);
+	}
+}
+
 static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char *why)
 {
 	xband *x = gen->extra;
@@ -954,6 +974,13 @@ static void xband_set_here_latch(genesis_context *gen, uint8_t mode, const char 
 			const char *e = getenv("XBAND_HERE_LOG_ALL");
 			log_all = e && *e == '1';
 		}
+		snprintf(here_ring[here_ring_n % HERE_RING], sizeof here_ring[0],
+			"%s depth %d->%d view %d->%d latch %d->%d (%s) kill=$%02X ctl=$%02X pc=$%06X\n",
+			mode_names[mode & 3], prev_depth, x->here_depth,
+			x->view_here, new_view, x->here_latch, effective,
+			why, x->kill, x->control,
+			gen->m68k ? gen->m68k->last_prefetch_address : 0);
+		here_ring_n++;
 		if (log_all || view_changed || hit_log < 120 || xband_log_burst > 0) {
 			if (xband_log_burst > 0) xband_log_burst--;
 			hit_log++;
