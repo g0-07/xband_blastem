@@ -331,7 +331,18 @@ static unsigned g_pending_n;
 // VBL handlers later — the latency the patches measure (2) and build their
 // run-start timing on.
 #define XS_PHASES        195
-#define XS_FLIGHT_MARGIN 25
+#define XS_FLIGHT_MARGIN_DEFAULT 25
+static int xs_flight_margin(void)   // XBAND_SYNC_FLIGHT_MARGIN overrides (0..194)
+{
+	static int m = -1;
+	if (m < 0) {
+		const char *e = getenv("XBAND_SYNC_FLIGHT_MARGIN");
+		m = e && *e ? atoi(e) : XS_FLIGHT_MARGIN_DEFAULT;
+		if (m < 0 || m >= 195) m = XS_FLIGHT_MARGIN_DEFAULT;
+	}
+	return m;
+}
+#define XS_FLIGHT_MARGIN (xs_flight_margin())
 static uint8_t  g_txq_pos[255];
 static uint8_t  g_barrier_phase;   // VCnt phase at our last barrier
 

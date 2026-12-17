@@ -194,6 +194,31 @@ static double xb_rx_period(void)
  */
 static double xb_tx_period_seconds = 0.0; // 0 = unset; computed lazily
 
+double xband_emu_seconds(void);   // xband.c
+
+// Clock of the 2400-baud transmit gate. Default: wall-clock time. A VBL
+// handler, which BlastEm runs in a fraction of a millisecond, then gets only
+// one or two bytes out per frame: MK1 (OS GameTalk, 3-byte packets) spreads
+// every packet over two frames and runs online at HALF SPEED (measured).
+// XBAND_UART_TX_EMUCLOCK=1 paces in emulated time instead (full packet per
+// frame) — but MK1 then falls back to the OS early (kForce); not yet the
+// default until that is understood and MK2/SSF2 are re-validated.
+static double tx_clock(void)
+{
+	static int wall = -1;
+	if (wall < 0) {
+		const char *e = getenv("XBAND_UART_TX_EMUCLOCK");
+		wall = !(e && *e == '1');
+	}
+	if (!wall) {
+		double t = xband_emu_seconds();
+		if (t >= 0) {
+			return t;
+		}
+	}
+	return mono_now();
+}
+
 static double xb_tx_period(void)
 {
 	if (xb_tx_period_seconds == 0.0) {
@@ -435,7 +460,7 @@ void xband_uart_write_tx(xband_uart *u, uint8_t value)
 	// burst-emitting into TCP send buffers.
 	double tx_period = xb_tx_period();
 	if (tx_period > 0) {
-		double now = mono_now();
+		double now = tx_clock();
 		if (u->tx_busy_until < now) u->tx_busy_until = now;
 		u->tx_busy_until += tx_period;
 	}
@@ -467,7 +492,7 @@ uint8_t xband_uart_read_status1(xband_uart *u)
 	// txFull = FIFO actually full OR shift register still busy from the last
 	// write. The busy-timer is what gates firmware emit rate to 2400 baud.
 	double tx_period = xb_tx_period();
-	int tx_busy = tx_period > 0 && mono_now() < u->tx_busy_until;
+	int tx_busy = tx_period > 0 && tx_clock() < u->tx_busy_until;
 	if (fifo_full(&u->tx) || tx_busy) s |= UART_S1_TX_FULL;
 	if (fifo_empty(&u->tx) && !tx_busy) s |= UART_S1_TX_EMPTY;
 	if (u->overrun) {

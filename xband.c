@@ -4272,3 +4272,15 @@ uint64_t xband_abs_cycle(uint32_t current_cycle)
 {
 	return g_cycles_deducted + current_cycle;
 }
+
+// Emulated time in seconds (NTSC master clock), continuous across the cycle
+// counter deduction; -1 before the 68K exists.
+double xband_emu_seconds(void)
+{
+	extern system_header *current_system;
+	genesis_context *g = (genesis_context *)current_system;
+	if (!g || !g->m68k) {
+		return -1.0;
+	}
+	return (double)xband_abs_cycle(g->m68k->current_cycle) / 53693175.0;
+}
