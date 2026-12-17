@@ -67,6 +67,7 @@ static volatile unsigned long long frame_shot_at;
 /* "M FRAME PATH": dump the 64 KB work RAM at lockstep frame FRAME */
 static char frame_ram_path[512];
 static volatile unsigned long long frame_ram_at;
+static int frame_ram_sram;   /* 1 = dump FRED SRAM (N command) instead of work RAM */
 static volatile uint32_t bp_arm_addr;   /* nonzero -> insert breakpoint at this addr in tick */
 static volatile int bp_hits;            /* how many more hits to log (0 = disabled) */
 static uint32_t bp_active_addr;
@@ -188,7 +189,9 @@ static void padinject_serve(int listen_fd)
 					char out[32];
 					int len = snprintf(out, sizeof out, "%llu\n", xband_sync_frame());
 					send(fd, out, len, 0);
-				} else if (line[0] == 'M' && line[1] == ' ') {
+				} else if ((line[0] == 'M' || line[0] == 'N') && line[1] == ' ') {
+					/* "M FRAME PATH" work RAM, "N FRAME PATH" FRED SRAM (64 KB) */
+					frame_ram_sram = line[0] == 'N';
 					unsigned long long at;
 					char path[512];
 					if (sscanf(line + 2, "%llu %511s", &at, path) == 2) {
@@ -429,10 +432,11 @@ void xband_padinject_tick(void)
 	if (frame_ram_at && xband_sync_frame() >= frame_ram_at) {
 		genesis_context *mg = (genesis_context *)current_system;
 		frame_ram_at = 0;
-		FILE *mf = mg && mg->work_ram ? fopen(frame_ram_path, "wb") : NULL;
+		uint16_t *src = !mg ? NULL : frame_ram_sram ? (uint16_t *)mg->save_storage : mg->work_ram;
+		FILE *mf = src ? fopen(frame_ram_path, "wb") : NULL;
 		if (mf) {
 			for (int i = 0; i < 0x8000; i++) {   /* big-endian bytes, 68K view */
-				uint8_t be[2] = { (uint8_t)(mg->work_ram[i] >> 8), (uint8_t)mg->work_ram[i] };
+				uint8_t be[2] = { (uint8_t)(src[i] >> 8), (uint8_t)src[i] };
 				fwrite(be, 1, 2, mf);
 			}
 			fclose(mf);
