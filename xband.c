@@ -722,6 +722,29 @@ static void update_kill(genesis_context *gen, uint8_t value)
 			uint32_t a7 = m->aregs[7];
 			uint8_t *wr = (uint8_t *)gen->work_ram;
 			xband_dump_here_ring();
+			{
+				/* keep SRAM + work RAM of the moment (68K byte order): the game
+				 * patch wrote its exit reason just before calling the OS */
+				const char *port = getenv("XBAND_PAD_TCP");
+				char name[64];
+				uint16_t *srcs[2] = { (uint16_t *)gen->save_storage, gen->work_ram };
+				const char *kinds[2] = { "sram", "wram" };
+				for (int k = 0; k < 2; k++) {
+					if (!srcs[k]) {
+						continue;
+					}
+					snprintf(name, sizeof name, "xband-kforce-%s-%s.bin", kinds[k], port && *port ? port : "0");
+					FILE *df = fopen(name, "wb");
+					if (df) {
+						for (int i = 0; i < 0x8000; i++) {
+							uint8_t be[2] = { (uint8_t)(srcs[k][i] >> 8), (uint8_t)srcs[k][i] };
+							fwrite(be, 1, 2, df);
+						}
+						fclose(df);
+						fprintf(stderr, "[xband-crash] %s saved to %s\n", kinds[k], name);
+					}
+				}
+			}
 			fprintf(stderr, "[xband-crash] kForce from swapper lpf=$%06X A7=$%06X — supervisor stack (exception frame):\n", lpf, a7);
 			for (int i = 0; i < 32; i += 2) {
 				uint32_t aa = (a7 + i) & 0xFFFF;
