@@ -229,8 +229,17 @@ void render_do_audio_ready(audio_source *src)
 			system_request_exit(current_system, 0);
 		}
 	} else if (sync_src == SYNC_AUDIO) {
+		// XBAND_AUDIO_NOWAIT=1: the wall-clock frame limiter alone sets the
+		// pace — do not block the emulation on the audio driver (Windows 11:
+		// dummy driver with its own, slightly slow clock; via the lockstep it
+		// slowed both boxes to ~59.4 frames/s). An unread buffer is replaced.
+		static int nowait = -1;
+		if (nowait < 0) {
+			const char *e = getenv("XBAND_AUDIO_NOWAIT");
+			nowait = e && *e == '1';
+		}
 		SDL_LockMutex(audio_mutex);
-			while (src->front_populated) {
+			while (src->front_populated && !nowait) {
 				SDL_CondWait(src->opaque, audio_mutex);
 			}
 			int16_t *tmp = src->front;

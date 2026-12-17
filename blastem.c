@@ -518,6 +518,10 @@ int main(int argc, char ** argv)
 	if (xband_second || xband_diag) {
 		if (!getenv("SDL_AUDIODRIVER"))      putenv("SDL_AUDIODRIVER=dummy");
 		if (!getenv("XBAND_FRAME_LIMIT_HZ")) putenv("XBAND_FRAME_LIMIT_HZ=59.922743");   /* NTSC Genesis */
+		/* the silent dummy driver must not pace the emulation (its clock ran
+		 * ~1 % slow and, via the lockstep, held both boxes at ~59.4 frames/s:
+		 * judder on a 60 Hz screen) — the frame limiter alone does */
+		if (!getenv("XBAND_AUDIO_NOWAIT"))   putenv("XBAND_AUDIO_NOWAIT=1");
 	}
 	if (xband_diag) {
 		if (!getenv("XBAND_UART_TRACE"))  putenv("XBAND_UART_TRACE=1");
