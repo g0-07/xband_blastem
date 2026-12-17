@@ -9,6 +9,7 @@
 
 #include "xband_sync.h"
 #include "xband_uart.h"
+uint64_t xband_abs_cycle(uint32_t current_cycle);   // xband.c: continuous cycle time
 #include "system.h"
 #include "genesis.h"
 #include "serialize.h"
@@ -351,7 +352,7 @@ static uint8_t xs_phase_now(void)
 	}
 	// same cycle-derived clock as the FRED VCnt registers (xband.c)
 	uint32_t mclk_frame = 3420u * 262u;
-	uint32_t pos = gen->m68k->current_cycle % mclk_frame;
+	uint32_t pos = (uint32_t)(xband_abs_cycle(gen->m68k->current_cycle) % mclk_frame);
 	return (uint8_t)(((uint64_t)pos * XS_PHASES / mclk_frame + 18) % XS_PHASES);
 }
 

@@ -4,6 +4,14 @@
 #include "serialize.h"
 #include "xband_uart.h"
 
+// Continuous master-clock time. genesis.c deducts a large, frame-unaligned
+// amount from the 68K cycle counter about every 80 s of emulation (before the
+// 32-bit counter overflows); everything that derives a raster position or a
+// frame number from the cycle counter must add the deducted total back, or
+// the FRED VCnt and the lockstep tunnel's frame phase jump at that moment.
+void xband_cycles_deducted(uint32_t deduction);
+uint64_t xband_abs_cycle(uint32_t current_cycle);
+
 #define XBAND_REGS 0xE0
 
 typedef struct {

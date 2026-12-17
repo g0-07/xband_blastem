@@ -20,6 +20,7 @@
 #include "jcart.h"
 #include "config.h"
 #include "event_log.h"
+#include "xband.h"
 #define MCLKS_NTSC 53693175
 #define MCLKS_PAL  53203395
 
@@ -536,6 +537,7 @@ m68k_context * sync_components(m68k_context * context, uint32_t address)
 				jcart_adjust_cycles(gen, deduction);
 			}
 			context->current_cycle -= deduction;
+			xband_cycles_deducted(deduction);
 			z80_adjust_cycles(z_context, deduction);
 			ym_adjust_cycles(gen->ym, deduction);
 			if (gen->ym->vgm) {

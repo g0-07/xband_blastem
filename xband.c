@@ -2719,9 +2719,11 @@ static uint8_t xband_reg_read_b(uint32_t address, void *context)
 		// polls the FRED VCnt every tick and BAILS if it advances by more
 		// than +1 ("Check that VCnt is just 1 higher"). The cycle count is
 		// continuous and monotonic. NTSC: 3420 MCLK/line × 262 lines.
+		// (continuous across genesis.c's periodic cycle-counter deduction)
 		uint32_t mclk_frame = 3420u * 262u;
-		uint32_t frame_no  = m68k->current_cycle / mclk_frame;
-		uint32_t frame_pos = m68k->current_cycle % mclk_frame;
+		uint64_t abs_cycle = xband_abs_cycle(m68k->current_cycle);
+		uint32_t frame_no  = (uint32_t)(abs_cycle / mclk_frame);
+		uint32_t frame_pos = (uint32_t)(abs_cycle % mclk_frame);
 		x->frame_parity = frame_no & 1;
 		if ((uint16_t)frame_no != x->rx_last_vcounter) {
 			x->rx_last_vcounter = (uint16_t)frame_no;
@@ -4213,3 +4215,18 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	return info;
 }
 
+// ---- continuous cycle time (see xband.h) ----
+static uint64_t g_cycles_deducted;
+
+void xband_cycles_deducted(uint32_t deduction)
+{
+	g_cycles_deducted += deduction;
+	// rare (every ~80 s): lets a log reader line up timing glitches with it
+	fprintf(stderr, "[xband-cycadj] deducted %u cycles (frame phase shift %u of %u)\n",
+		deduction, deduction % (3420u * 262u), 3420u * 262u);
+}
+
+uint64_t xband_abs_cycle(uint32_t current_cycle)
+{
+	return g_cycles_deducted + current_cycle;
+}
