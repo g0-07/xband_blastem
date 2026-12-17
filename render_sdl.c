@@ -516,7 +516,12 @@ static void render_quit()
 	free_surfaces();
 #ifndef DISABLE_OPENGL
 	if (render_gl) {
-		gl_teardown();
+		/* atexit: the context may not be current here (seen when Windows ends
+		 * the process from another path) and then every gl call dereferences a
+		 * NULL dispatch table. The driver frees the objects with the process. */
+		if (!SDL_GL_MakeCurrent(main_window, main_context) && SDL_GL_GetCurrentContext() == main_context) {
+			gl_teardown();
+		}
 		SDL_GL_DeleteContext(main_context);
 	}
 #endif
