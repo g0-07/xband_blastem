@@ -327,6 +327,11 @@ uint16_t read_dma_value(uint32_t address)
 static uint16_t get_open_bus_value(system_header *system)
 {
 	genesis_context *genesis = (genesis_context *)system;
+	uint16_t value;
+	if (genesis->mapper_type == MAPPER_XBAND
+		&& xband_open_bus(genesis, genesis->m68k->last_prefetch_address, &value)) {
+		return value;
+	}
 	return read_dma_value(genesis->m68k->last_prefetch_address/2);
 }
 

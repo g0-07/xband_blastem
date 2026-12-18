@@ -497,6 +497,29 @@ static inline int xband_safe_ram_hit(xband *x, uint32_t address)
 	return address >= base && address < bnd;
 }
 
+// Open-bus value for a CPU prefetch inside the relocated SafeRam window.
+// genesis.c builds open bus from the last prefetch address through the DMA
+// path, which deliberately bypasses this window to the cart (bus-master
+// view). The CPU itself fetched the patch code from FRED's SRAM, so that is
+// what the bus held. NBA Jam's patch relies on it: turnOffSound waits with
+// "tst.w $A11100 / beq" (whole word, not bit 8); on hardware the open-bus
+// upper bits make the word non-zero, with the cart bytes ($00 in Rev 0)
+// it spun forever at imask 7 at the end of every period.
+// Returns 1 and the word in *value when the address is inside the window.
+int xband_open_bus(genesis_context *gen, uint32_t address, uint16_t *value)
+{
+	if (!gen->extra || !gen->save_storage) {
+		return 0;
+	}
+	xband *x = gen->extra;
+	address &= 0xFFFFFE;
+	if (x->view_here || !xband_safe_ram_hit(x, address)) {
+		return 0;
+	}
+	*value = ((uint16_t *)gen->save_storage)[(address & 0xFFFF) >> 1];
+	return 1;
+}
+
 // Activated by XBAND_FRED_TRACE=1. Logs every kill/control register write and
 // changes to the safe-RAM/safe-ROM/range/transition registers. Used to find
 // missing mappings — e.g. MK2's mapgame() sets kEnFixedInternal+kEnSafeRom
