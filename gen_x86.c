@@ -201,9 +201,47 @@ void jmp_nocheck(code_info *code, code_ptr dest)
 	code->cur = out;
 }
 
+#ifdef _WIN32
+#include <windows.h>
+/* Diagnosis: who keeps asking for code space? Every new code chunk records
+ * the call stack (a sampling profile of JIT growth); the EXHAUSTED dump
+ * prints the most frequent frames, module-relative for addr2line. */
+#define ALLOC_SITES 64
+static void *alloc_site[ALLOC_SITES];
+static unsigned alloc_site_n[ALLOC_SITES];
+static void note_alloc_stack(void)
+{
+	void *frames[8];
+	USHORT n = CaptureStackBackTrace(1, 8, frames, NULL);
+	for (USHORT f = 0; f < n; f++) {
+		int i;
+		for (i = 0; i < ALLOC_SITES && alloc_site[i] && alloc_site[i] != frames[f]; i++) {}
+		if (i < ALLOC_SITES) {
+			alloc_site[i] = frames[f];
+			alloc_site_n[i]++;
+		}
+	}
+}
+void dump_alloc_sites(void)
+{
+	char *base = (char *)GetModuleHandle(NULL);
+	fprintf(stderr, "[jit-alloc] frames on code-chunk allocations (module offset: count):\n");
+	for (int i = 0; i < ALLOC_SITES && alloc_site[i]; i++) {
+		if (alloc_site_n[i] > 20) {
+			fprintf(stderr, "  +%llx %u\n", (unsigned long long)((char *)alloc_site[i] - base), alloc_site_n[i]);
+		}
+	}
+	fflush(stderr);
+}
+#else
+static void note_alloc_stack(void) {}
+void dump_alloc_sites(void) {}
+#endif
+
 void check_alloc_code(code_info *code, uint32_t inst_size)
 {
 	if (code->cur + inst_size > code->last) {
+		note_alloc_stack();
 		size_t size = CODE_ALLOC_SIZE;
 		code_ptr next_code = alloc_code(&size);
 		if (!next_code) {

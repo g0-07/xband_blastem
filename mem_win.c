@@ -136,6 +136,10 @@ void * alloc_code(size_t *size)
 				(size_t)(jit_arena_cur - jit_arena_base) / (1024*1024));
 			extern void m68k_dump_inval_callers(void);
 			m68k_dump_inval_callers();
+			extern void dump_alloc_sites(void);
+			dump_alloc_sites();
+			extern void dump_jit_stats(void);
+			dump_jit_stats();
 		}
 	}
 

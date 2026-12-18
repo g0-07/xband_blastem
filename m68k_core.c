@@ -1140,6 +1140,20 @@ static void translate_m68k(m68k_context *context, m68kinst * inst)
 	}
 }
 
+/* Diagnosis of JIT growth, printed when the code arena is exhausted. */
+uint64_t jitstat_stream_calls, jitstat_stream_bytes, jitstat_retrans_alloc, jitstat_retrans_inplace, jitstat_oob_alloc;
+uint32_t jitstat_stream_addr[16]; uint32_t jitstat_stream_addr_n[16];
+void dump_jit_stats(void)
+{
+	fprintf(stderr, "[jit-stat] streams %llu (%llu KB), retranslations new %llu / in place %llu, out-of-bounds stubs new %llu\n",
+		(unsigned long long)jitstat_stream_calls, (unsigned long long)(jitstat_stream_bytes / 1024),
+		(unsigned long long)jitstat_retrans_alloc, (unsigned long long)jitstat_retrans_inplace,
+		(unsigned long long)jitstat_oob_alloc);
+	for (int i = 0; i < 16 && jitstat_stream_addr_n[i]; i++) {
+		fprintf(stderr, "[jit-stat]   stream start $%06X x%u\n", jitstat_stream_addr[i], jitstat_stream_addr_n[i]);
+	}
+	fflush(stderr);
+}
 void translate_m68k_stream(uint32_t address, m68k_context * context)
 {
 	m68kinst instbuf;
@@ -1150,6 +1164,13 @@ void translate_m68k_stream(uint32_t address, m68k_context * context)
 	}
 	extern uint32_t xband_cur_stream_start;
 	xband_cur_stream_start = address; // for the XBAND_TRAP_ZONE diagnostic
+	jitstat_stream_calls++;
+	{
+		int i;
+		for (i = 0; i < 16 && jitstat_stream_addr_n[i] && jitstat_stream_addr[i] != address; i++) {}
+		if (i < 16) { jitstat_stream_addr[i] = address; jitstat_stream_addr_n[i]++; }
+	}
+	code_ptr stat_start = code->cur;
 	uint16_t *encoded, *next;
 	do {
 		if (opts->address_log) {
@@ -1192,8 +1213,10 @@ void translate_m68k_stream(uint32_t address, m68k_context * context)
 			address = opts->gen.deferred->address;
 		}
 	} while(opts->gen.deferred);
+	if (code->cur > stat_start) jitstat_stream_bytes += code->cur - stat_start;
 }
 
+#define OOB_STUB_ROOM 192   // translate_out_of_bounds needs ~100 bytes; checked below
 void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 {
 	m68k_options * opts = context->options;
@@ -1207,12 +1230,34 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 		// Address lives in a pure-function chunk (no direct pointer, no
 		// MMAP_CODE metadata) — the original entry was an out-of-bounds
 		// stub (e.g. XBAND zero-page dispatcher) that got patched by an
-		// invalidation sweep. Regenerate the stub in fresh code space.
-		check_alloc_code(code, 32);
+		// invalidation sweep. Regenerate the stub, in place when the old
+		// code has room: the XBAND OS flips kRomHi every frame while it waits
+		// for an opponent, which invalidates the low 64 KB each time; a fresh
+		// stub per flip filled the 512 MB code arena in minutes (crash,
+		// beta tester 18.12.2026).
+		if (orig_start && orig_size >= OOB_STUB_ROOM) {
+			code_info tmp = *code;
+			code->cur = orig_start;
+			code->last = orig_start + orig_size + 5;
+			translate_out_of_bounds(opts, address);
+			if (code->cur > orig_start + orig_size) {
+				fatal_error("out-of-bounds stub at %X needs %d bytes, room %d\n",
+					address, (int)(code->cur - orig_start), orig_size);
+			}
+			*code = tmp;
+			return orig_start;
+		}
+		jitstat_oob_alloc++;
+		check_alloc_code(code, OOB_STUB_ROOM);
 		code_ptr stub_start = code->cur;
 		translate_out_of_bounds(opts, address);
-		code_ptr stub_end = code->cur;
-		map_native_address(context, address, stub_start, 2, stub_end - stub_start);
+		if (code->cur > stub_start + OOB_STUB_ROOM) {
+			fatal_error("out-of-bounds stub at %X needs %d bytes, room %d\n",
+				address, (int)(code->cur - stub_start), OOB_STUB_ROOM);
+		}
+		// reserve the room, so the next flip finds it big enough
+		code->cur = stub_start + OOB_STUB_ROOM;
+		map_native_address(context, address, stub_start, 2, OOB_STUB_ROOM);
 		if (orig_start) {
 			jmp(&orig_code, stub_start);
 		}
@@ -1220,9 +1265,17 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 	}
 	m68kinst instbuf;
 	after = m68k_decode(inst, &instbuf, orig);
-	if (orig_size != MAX_NATIVE_SIZE) {
+	// A division translates to more than MAX_NATIVE_SIZE bytes. Retranslated
+	// "in place" it overflowed its slot, and check_alloc_code then started a
+	// fresh 1 MB code chunk that was abandoned right after. The XBAND OS
+	// flips kRomHi every frame while it waits in the menu for an opponent,
+	// so that leaked ~3 MB/s until the 512 MB arena was gone (crash, beta
+	// tester 18.12.2026). Divisions always get new room instead.
+	uint8_t too_big = instbuf.op == M68K_DIVS || instbuf.op == M68K_DIVU;
+	if (orig_size != MAX_NATIVE_SIZE || too_big) {
 		deferred_addr * orig_deferred = opts->gen.deferred;
 
+		jitstat_retrans_alloc++;
 		//make sure we have enough code space for the max size instruction
 		check_alloc_code(code, MAX_NATIVE_SIZE);
 		code_ptr native_start = code->cur;
@@ -1273,6 +1326,7 @@ void * m68k_retranslate_inst(uint32_t address, m68k_context * context)
 		m68k_handle_deferred(context);
 		return native_start;
 	} else {
+		jitstat_retrans_inplace++;
 		code_info tmp = *code;
 		*code = orig_code;
 		translate_m68k(context, &instbuf);
