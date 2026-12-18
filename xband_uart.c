@@ -438,6 +438,30 @@ void xband_uart_write_tx(xband_uart *u, uint8_t value)
 		// echoes AND the OS-call handshake bytes that run in latch=1
 		// windows — rides the lockstep barrier. One transport, one
 		// latency, frame-deterministic (see xband_uart.h gt_mode).
+		{
+			/* Test hook XBAND_UART_CORRUPT_AT=N[,M,...]: flip the N-th GameTalk
+			 * byte this box sends, so the peer receives a damaged packet and
+			 * the game patch has to run its line-noise recovery. */
+			static long corrupt_at[8];
+			static int corrupt_n = -1;
+			static long gt_tx_count;
+			if (corrupt_n < 0) {
+				corrupt_n = 0;
+				const char *e = getenv("XBAND_UART_CORRUPT_AT");
+				while (e && *e && corrupt_n < 8) {
+					corrupt_at[corrupt_n++] = strtol(e, (char **)&e, 10);
+					while (*e == ',') e++;
+				}
+			}
+			gt_tx_count++;
+			for (int i = 0; i < corrupt_n; i++) {
+				if (corrupt_at[i] == gt_tx_count) {
+					fprintf(stderr, "[xband-corrupt] GameTalk TX byte #%ld %02X -> %02X\n",
+						gt_tx_count, value, value ^ 0x5A);
+					value ^= 0x5A;
+				}
+			}
+		}
 		xband_sync_queue_tx(value);
 	} else {
 		if (fifo_full(&u->tx)) {
