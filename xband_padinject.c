@@ -435,6 +435,31 @@ void xband_padinject_tick(void)
 			}
 		}
 	}
+	{
+		/* XBAND_SRAM_WATCH=HEXADDR: same for the FRED SRAM long at that offset
+		 * (the OS dispatcher pointer $CC was found overwritten before a kForce) */
+		static int sw_init;
+		static uint32_t sw_addr, sw_last;
+		static int sw_logs;
+		if (!sw_init) {
+			const char *e = getenv("XBAND_SRAM_WATCH");
+			sw_addr = e && *e ? (uint32_t)strtoul(e, NULL, 16) : 0xFFFFFFFF;
+			sw_init = 1;
+		}
+		genesis_context *sg = (genesis_context *)current_system;
+		if (sw_addr != 0xFFFFFFFF && sg && sg->save_storage && sg->m68k && sw_logs < 400) {
+			uint16_t *ss = (uint16_t *)sg->save_storage;
+			uint32_t a = (sw_addr & 0xFFFF) >> 1;
+			uint32_t v = ((uint32_t)ss[a] << 16) | ss[(a + 1) & 0x7FFF];
+			if (v != sw_last) {
+				fprintf(stderr, "[xband-sram-watch] $%04X: %08X -> %08X at frame %llu lpf=$%06X\n",
+					sw_addr & 0xFFFF, sw_last, v, xband_sync_frame(),
+					sg->m68k->last_prefetch_address);
+				sw_last = v;
+				sw_logs++;
+			}
+		}
+	}
 	if (frame_ram_at && xband_sync_frame() >= frame_ram_at) {
 		genesis_context *mg = (genesis_context *)current_system;
 		frame_ram_at = 0;
