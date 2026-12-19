@@ -1,3 +1,4 @@
+#include <sys/time.h>
 /*
  Copyright 2013 Michael Pavone
  This file is part of BlastEm.
@@ -1502,6 +1503,41 @@ uint8_t events_processed;
 
 static uint32_t last_width, last_height;
 static uint8_t interlaced;
+
+//XBAND_VIDEO_RAW=path: every displayed frame as raw 32-bit pixels, always
+//VIDEO_DUMP_W wide (narrower modes centred), for demo clips. Format logged once.
+#define VIDEO_DUMP_W 320
+static FILE *video_dump_file;
+static uint8_t video_dump_checked;
+static uint32_t video_dump_h;
+static void video_dump(uint32_t *src, int width, uint32_t height)
+{
+	if (!video_dump_checked) {
+		video_dump_checked = 1;
+		const char *path = getenv("XBAND_VIDEO_RAW");
+		if (path && *path && (video_dump_file = fopen(path, "wb"))) {
+			video_dump_h = height;
+			struct timeval tv;
+			gettimeofday(&tv, NULL);
+			fprintf(stderr, "[video-raw] %s %dx%u start_ms=%lld\n", path, VIDEO_DUMP_W, height,
+				(long long)tv.tv_sec * 1000 + tv.tv_usec / 1000);
+		}
+	}
+	if (!video_dump_file) {
+		return;
+	}
+	static uint32_t line[VIDEO_DUMP_W];
+	int pad = width < VIDEO_DUMP_W ? (VIDEO_DUMP_W - width) / 2 : 0;
+	for (uint32_t y = 0; y < video_dump_h; y++)
+	{
+		memset(line, 0, sizeof(line));
+		if (y < height) {
+			memcpy(line + pad, src + y * LINEBUF_SIZE, (width < VIDEO_DUMP_W ? width : VIDEO_DUMP_W) * sizeof(uint32_t));
+		}
+		fwrite(line, sizeof(line), 1, video_dump_file);
+	}
+	fflush(video_dump_file);
+}
 static void process_framebuffer(uint32_t *buffer, uint8_t which, int width)
 {
 	static uint8_t last;
@@ -1752,6 +1788,17 @@ void render_framebuffer_updated(uint8_t which, int width)
 	// unset the tick is a no-op. Lives here because this function is called
 	// exactly once per rendered frame from genesis.c::vdp_frame_complete().
 	xband_sync_tick();
+	// demo-clip dump: here, once per emulated frame (process_framebuffer may
+	// skip frames to match the monitor's refresh rate)
+	if (which <= FRAMEBUFFER_EVEN) {
+		uint32_t *done = (sync_src == SYNC_AUDIO_THREAD || sync_src == SYNC_EXTERNAL)
+			? locked_pixels : texture_buf;
+		if (done) {
+			uint32_t h = (video_standard == VID_NTSC ? 243 : 294) - (overscan_top[video_standard] + overscan_bot[video_standard]);
+			video_dump(done + overscan_left[video_standard] + LINEBUF_SIZE * overscan_top[video_standard],
+				width - overscan_left[video_standard] - overscan_right[video_standard], h);
+		}
+	}
 	// Accept/teardown daemon TCP connections even while the firmware is not
 	// polling the UART registers (see xband_uart_idle_pump).
 	xband_uart_idle_pump();

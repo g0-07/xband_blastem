@@ -1051,6 +1051,22 @@ static m68k_context * io_write(uint32_t location, m68k_context * context, uint8_
 			}
 		} else {
 			uint32_t masked = location & 0xFFF00;
+			{	//XBAND_Z80_TRACE=1: Z80 control by the 68K, once a second (diag)
+				static int trace = -1;
+				static uint32_t last_frame, toggles;
+				if (trace < 0) { trace = getenv("XBAND_Z80_TRACE") != NULL; }
+				if (trace && (masked == 0x11100 || masked == 0x11200)) {
+					toggles++;
+					uint32_t tpc = context->last_prefetch_address & 0xFFFFFF;
+					if (masked == 0x11200 || gen->vdp->frame - last_frame >= 60 || gen->vdp->frame < last_frame) {
+						fprintf(stderr, "[z80-ctl] f=%u %s=%d pc=$%06X zpc=$%04X writes=%u busreq=%d reset=%d\n",
+							gen->vdp->frame, masked == 0x11100 ? "busreq" : "reset_n", value & 1, tpc,
+							gen->z80->pc, toggles, gen->z80->busreq, gen->z80->reset);
+						last_frame = gen->vdp->frame;
+						toggles = 0;
+					}
+				}
+			}
 			if (masked == 0x11100) {
 				if (value & 1) {
 					dputs("bus requesting Z80");

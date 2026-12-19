@@ -2,6 +2,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdio.h>
+#include <sys/time.h>
 #include "render_audio.h"
 #include "util.h"
 #include "config.h"
@@ -266,11 +268,49 @@ static int16_t lowpass_sample(audio_source *src, int16_t last, int16_t current)
 	return current;
 }
 
+//XBAND_AUDIO_RAW=path: every source's samples as they are produced, in
+//emulated time (the sound card's mix drops samples whenever the emulator runs
+//ahead of it): path.srcN, f32le with gain applied, at the output rate.
+//Format logged once per source. Used for demo clips.
+static void audio_dump(audio_source *src, int16_t sample)
+{
+	static audio_source *seen[8];
+	static FILE *files[8];
+	static int checked, enabled;
+	if (!checked) {
+		checked = 1;
+		enabled = getenv("XBAND_AUDIO_RAW") && *getenv("XBAND_AUDIO_RAW");
+	}
+	if (!enabled) {
+		return;
+	}
+	int i;
+	for (i = 0; i < 8 && seen[i] && seen[i] != src; i++) {}
+	if (i == 8) {
+		return;
+	}
+	if (!seen[i]) {
+		seen[i] = src;
+		char path[1024];
+		snprintf(path, sizeof(path), "%s.src%d", getenv("XBAND_AUDIO_RAW"), i);
+		files[i] = fopen(path, "wb");
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		fprintf(stderr, "[audio-raw] %s rate=%u channels=%u f32le start_ms=%lld\n", path, sample_rate,
+			src->num_channels, (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000);
+	}
+	if (files[i]) {
+		float v = src->gain_mult * overall_gain_mult * (float)sample / 0x7FFF;
+		fwrite(&v, sizeof(v), 1, files[i]);
+	}
+}
+
 static void interp_sample(audio_source *src, int16_t last, int16_t current)
 {
 	int64_t tmp = last * ((src->buffer_fraction << 16) / src->buffer_inc);
 	tmp += current * (0x10000 - ((src->buffer_fraction << 16) / src->buffer_inc));
 	src->back[src->buffer_pos++] = tmp >> 16;
+	audio_dump(src, tmp >> 16);
 }
 
 static uint32_t sync_samples;
