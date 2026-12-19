@@ -975,6 +975,16 @@ static m68k_context * io_write(uint32_t location, m68k_context * context, uint8_
 	if (location < 0x10000) {
 		//Access to Z80 memory incurs a one 68K cycle wait state
 		context->current_cycle += MCLKS_PER_68K;
+		{	//XBAND_Z80_TRACE: 68K writes to Z80 RAM, and the ones lost without bus grant
+			static int trace = -1, n;
+			if (trace < 0) { trace = getenv("XBAND_Z80_TRACE") != NULL; }
+			if (trace && (location & 0x7FFF) < 0x4000 && n < 30000) {
+				n++;
+				fprintf(stderr, "[z80-w] f=%u %04X=%02X pc=$%06X%s\n", gen->vdp->frame, location & 0x1FFF, value,
+					context->last_prefetch_address & 0xFFFFFF,
+					(!z80_enabled || z80_get_busack(gen->z80, context->current_cycle)) ? "" : " LOST(no busack)");
+			}
+		}
 		if (!z80_enabled || z80_get_busack(gen->z80, context->current_cycle)) {
 			location &= 0x7FFF;
 			if (location < 0x4000) {
