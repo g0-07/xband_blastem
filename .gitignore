@@ -10,3 +10,4 @@ xband-daemon*.yaml
 xband-daemon*.log
 blastem*.log
 blastem*.log.prev
+xband.db

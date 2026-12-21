@@ -1,0 +1,33 @@
+# Builds BlastEm with XBAND for macOS (x86-64: the 68000 core translates to x86-64 code at
+# run time; Apple Silicon runs it through Rosetta 2). The result is an artifact with the
+# executable and the libraries it needs; the release package adds the launcher files.
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md', 'README']
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: brew install sdl2 glew pkg-config dylibbundler
+      - name: Build
+        run: make OS=Darwin -j3 blastem
+      - name: Bundle libraries
+        run: |
+          mkdir -p out/libs
+          cp blastem out/
+          dylibbundler -od -b -x out/blastem -d out/libs -p @executable_path/libs/
+          for f in default.cfg systems.cfg rom.db gamecontrollerdb.txt COPYING; do cp "$f" out/; done
+          cp -R shaders images out/
+          otool -L out/blastem
+          tar -czf blastem-macos-x86_64.tar.gz -C out .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blastem-macos-x86_64
+          path: blastem-macos-x86_64.tar.gz
