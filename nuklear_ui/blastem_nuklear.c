@@ -2461,6 +2461,72 @@ static void xb_scan_roms(void)
 	fprintf(stderr, "[xband-launch] %d of %d games, selected: %s\n", xb_num_found, xb_num_games, xb_games[xb_sel_game].title);
 }
 
+/* Updater: xband-bridge asks GitHub for a newer release (BlastEm itself has no
+ * HTTPS) and leaves update-available.txt next to the exe: tag, title, URL of the
+ * package. The launcher shows a button instead of its version; the bridge then
+ * installs the package after the launcher has closed and starts it again. */
+static char xb_upd_name[96], xb_upd_url[512];
+static int xb_upd_polls;
+
+static char *xb_bridge_path(void)
+{
+	return xb_exe_path(PATH_SEP "xband-bridge"
+#ifdef _WIN32
+		".exe"
+#endif
+	);
+}
+
+static void xb_update_check(void)
+{
+	char *bridge = xb_bridge_path();
+	char *dir = get_exe_dir();
+	const char *argv[] = {bridge, "update-check", "-dir", dir ? dir : ".", NULL};
+	xband_run_detached(argv);
+	free(bridge);
+	xb_upd_polls = 40;              /* look for its answer for about 20 s */
+}
+
+static void xb_update_poll(void)
+{
+	static int frame;
+	if (xb_upd_url[0] || xb_upd_polls <= 0 || ++frame % 30) return;
+	xb_upd_polls--;
+	char *path = xb_exe_path(PATH_SEP "update-available.txt");
+	FILE *f = fopen(path, "r");
+	free(path);
+	if (!f) return;
+	char tag[64], name[96], url[512];
+	if (fgets(tag, sizeof(tag), f) && fgets(name, sizeof(name), f) && fgets(url, sizeof(url), f)) {
+		name[strcspn(name, "\r\n")] = 0;
+		url[strcspn(url, "\r\n")] = 0;
+		snprintf(xb_upd_name, sizeof(xb_upd_name), "%s", name);
+		snprintf(xb_upd_url, sizeof(xb_upd_url), "%s", url);
+		fprintf(stderr, "[xband-update] %s available: %s\n", xb_upd_name, xb_upd_url);
+	}
+	fclose(f);
+}
+
+static void xb_update_install(void)
+{
+	char *bridge = xb_bridge_path();
+	char *exe = xb_exe_path(PATH_SEP "blastem"
+#ifdef _WIN32
+		".exe"
+#endif
+	);
+	char *dir = get_exe_dir();
+	char pid[24];
+	snprintf(pid, sizeof(pid), "%ld", xband_pid());
+	const char *argv[] = {bridge, "update-apply", "-dir", dir ? dir : ".", "-url", xb_upd_url,
+		"-wait", pid, "-restart", exe, NULL};
+	if (!xband_run_detached(argv)) {
+		exit(0);                    /* the bridge waits for us, installs and starts the launcher again */
+	}
+	free(bridge);
+	free(exe);
+}
+
 static void xb_load_games(void)
 {
 	xb_num_games = 0;
@@ -2584,7 +2650,21 @@ void view_xband_home(struct nk_context *context)
 		static const float title_row[] = {0.25f, 0.75f};
 		nk_layout_row(context, NK_DYNAMIC, fh * 1.3f, 2, title_row);
 		nk_label_colored(context, "X B A N D", NK_TEXT_LEFT, gold);
-		nk_label_colored(context, xb_version, NK_TEXT_RIGHT, dim);
+		static int upd_asked;
+		if (!upd_asked) {           /* only the launcher asks, not every game start */
+			upd_asked = 1;
+			xb_update_check();
+		}
+		xb_update_poll();
+		if (xb_upd_url[0]) {
+			char label[128];
+			snprintf(label, sizeof(label), "Update to %s", xb_upd_name);
+			if (nk_button_label(context, label)) {
+				xb_update_install();
+			}
+		} else {
+			nk_label_colored(context, xb_version, NK_TEXT_RIGHT, dim);
+		}
 
 		/* two columns, so that all games are visible without scrolling */
 		/* (drawn in list order: the keyboard/gamepad focus starts on the first

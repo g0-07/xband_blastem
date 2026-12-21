@@ -50,4 +50,14 @@ int xband_second_instance(void);
 /* Show a folder in the system's file manager. */
 void xband_open_folder(const char *path);
 
+/*
+ * Start a program hidden and detached (not in BlastEm's job, survives it):
+ * argv[0] is the program, the list ends with NULL. Used for the updater
+ * (xband-bridge update-check / update-apply). Returns 0 on success.
+ */
+int xband_run_detached(const char *const argv[]);
+
+/* The id of this process (the updater waits until it has exited). */
+long xband_pid(void);
+
 #endif /* XBAND_LAUNCH_H_ */

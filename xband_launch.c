@@ -155,6 +155,40 @@ int xband_relaunch(const char *exe_path, const char *game_path, const char *firm
 	return 0;
 }
 
+int xband_run_detached(const char *const argv[])
+{
+	char cmd[4096];
+	size_t n = 0;
+	cmd[0] = 0;
+	for (int i = 0; argv[i]; i++) {
+		n += snprintf(cmd + n, n < sizeof(cmd) ? sizeof(cmd) - n : 0, "%s\"%s\"", i ? " " : "", argv[i]);
+		if (n >= sizeof(cmd)) return 1;
+	}
+	STARTUPINFOA si;
+	PROCESS_INFORMATION pi;
+	memset(&si, 0, sizeof(si));
+	si.cb = sizeof(si);
+	memset(&pi, 0, sizeof(pi));
+	BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE,
+		CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL, &si, &pi);
+	if (!ok) {
+		ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE,
+			CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
+	}
+	if (!ok) {
+		fprintf(stderr, "[xband-launch] start failed (%lu): %s\n", (unsigned long)GetLastError(), cmd);
+		return 1;
+	}
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return 0;
+}
+
+long xband_pid(void)
+{
+	return (long)GetCurrentProcessId();
+}
+
 void xband_open_folder(const char *path)
 {
 	char cmd[1100];
@@ -173,6 +207,7 @@ void xband_open_folder(const char *path)
 #include <unistd.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 static pid_t g_daemon_pid = 0;
 
@@ -215,6 +250,26 @@ void xband_open_folder(const char *path)
 int xband_second_instance(void)
 {
 	return 0; /* single-instance audio contention is a Windows-specific concern */
+}
+
+int xband_run_detached(const char *const argv[])
+{
+	pid_t pid = fork();
+	if (pid < 0) return 1;
+	if (pid == 0) {
+		setsid();
+		if (fork() == 0) {          /* grandchild: no zombie left behind */
+			execv(argv[0], (char *const *)argv);
+		}
+		_exit(0);
+	}
+	waitpid(pid, NULL, 0);
+	return 0;
+}
+
+long xband_pid(void)
+{
+	return (long)getpid();
 }
 
 int xband_relaunch(const char *exe_path, const char *game_path, const char *firmware_path)
