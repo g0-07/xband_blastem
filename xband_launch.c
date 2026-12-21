@@ -203,7 +203,11 @@ void xband_launch_shutdown(void)
 void xband_open_folder(const char *path)
 {
 	if (fork() == 0) {
+#ifdef __APPLE__
+		execlp("open", "open", path, (char *)NULL);
+#else
 		execlp("xdg-open", "xdg-open", path, (char *)NULL);
+#endif
 		_exit(127);
 	}
 }
