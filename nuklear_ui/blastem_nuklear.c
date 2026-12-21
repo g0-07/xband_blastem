@@ -2382,7 +2382,6 @@ static int   xb_num_found = 0;
 static int   xb_sel_game = 0;
 static int   xb_slot = 0;                     /* 0 = Player 1, 1 = Player 2 */
 static char  xb_server[128];
-static char  xb_server_default[128];          /* from xband.cfg */
 static uint8_t xb_server_init;
 static char  xb_version[64];
 
@@ -2507,13 +2506,6 @@ static void xb_launch_selected(void)
 	char slotc = '1' + xb_slot;
 	int uart_port = 5800 + xb_slot;
 
-	/* Remember the server only when the player chose his own: otherwise a newer
-	 * package with another default would keep using the old address. (The former
-	 * key "server" was always written, so it says nothing about a choice.) */
-	config_dirty = 1;
-	config = tern_insert_path(config, "xband\0own_server\0",
-		(tern_val){.ptrval = strdup(strcmp(xb_server, xb_server_default) ? xb_server : "")}, TVAL_PTR);
-
 	/* Relaunch into a FRESH process via the CLI cold-start path
 	 * (`blastem -o <game> <firmware>`) instead of loading the game here with
 	 * init_system_with_media. The menu's warm-init path corrupts the heap for
@@ -2573,15 +2565,15 @@ void view_xband_home(struct nk_context *context)
 {
 	static const struct nk_color gold = {242, 183, 10, 255}, dim = {120, 120, 120, 255};
 	if (!xb_server_init) {
-		/* bundled default (line "addr" or "server=addr"), then the player's own */
+		/* the server comes from xband.cfg next to the exe (line "addr" or
+		 * "server=addr") - no field in the launcher: whoever needs another
+		 * server edits that file. (An address typed into the field of older
+		 * versions, config key xband/own_server, is no longer used.) */
 		char line[160];
 		xb_read_line(PATH_SEP "xband.cfg", line, sizeof(line));
 		char *eq = strchr(line, '=');
 		char *def = eq ? eq + 1 : line;
-		snprintf(xb_server_default, sizeof(xb_server_default), "%s", *def ? def : "127.0.0.1:57676");
-		char *own = tern_find_path_default(config, "xband\0own_server\0",
-			(tern_val){.ptrval = NULL}, TVAL_PTR).ptrval;
-		snprintf(xb_server, sizeof(xb_server), "%s", own && *own ? own : xb_server_default);
+		snprintf(xb_server, sizeof(xb_server), "%s", *def ? def : "127.0.0.1:57676");
 		xb_server_init = 1;
 	}
 	uint32_t width = render_width();
@@ -2630,12 +2622,6 @@ void view_xband_home(struct nk_context *context)
 		if (nk_button_label(context, "Controls")) {
 			push_view(view_settings);
 		}
-
-		nk_layout_row_dynamic(context, fh * 1.5f, 2);
-		nk_label(context, "XBAND server:", NK_TEXT_LEFT);
-		int slen = strlen(xb_server);
-		nk_edit_string(context, NK_EDIT_SIMPLE, xb_server, &slen, sizeof(xb_server) - 1, nk_filter_ascii);
-		xb_server[slen] = 0;
 
 		nk_layout_row_dynamic(context, fh * 1.3f, 1);
 		nk_checkbox_label(context, " This is the second player on this PC", &xb_slot);
