@@ -24,10 +24,11 @@ https://github.com/user-attachments/assets/c7ce54ad-91ec-48ce-badf-f74c89bfa597
 - **Server.** Matchmaking, game patches, X-Mail, news and rankings. It is
   already set up (`xband.cfg`), and you don't need to run one yourself.
 
-**Supported games** (US versions):
+**Supported games:**
 
 | Game | Notes |
 |---|---|
+| Gipfelsturm | A card game for 2 to 4 players, made for the Genesis and for XBAND. **Included** in the package. Online: the two of you plus up to two computer players, 60 seconds per turn. |
 | Mortal Kombat | |
 | Mortal Kombat II | |
 | Super Street Fighter II | |
@@ -36,7 +37,7 @@ https://github.com/user-attachments/assets/c7ce54ad-91ec-48ce-badf-f74c89bfa597
 | NHL '95 | |
 | Road Rash 3 | Known to be buggy online. Its original game patch reports no results. |
 
-**ROMs are not included and can't be provided.** You need your own.
+All games except Gipfelsturm: US versions. **Their ROMs are not included and can't be provided.** You need your own.
 
 ## Download and first start
 
@@ -109,5 +110,6 @@ your opponent's internet address. It has no passwords.
 - **XBAND** was a product of Catapult Entertainment, Inc. This is a
   non-commercial fan project with no connection to Catapult, Sega or the game
   publishers. All trademarks belong to their owners.
-- Game ROMs are not part of this project and are never distributed here.
+- ROMs of commercial games are not part of this project and are never distributed here.
+  Gipfelsturm comes with the package with its author's permission.
 
