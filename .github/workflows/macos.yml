@@ -1,0 +1,49 @@
+# Builds BlastEm with XBAND for macOS (x86-64: the 68000 core translates to x86-64 code at
+# run time; Apple Silicon runs it through Rosetta 2). Portable build: the official SDL2
+# framework and a static GLEW, no Homebrew. The artifact holds the executable, its framework
+# and the data files; the release package adds the launcher files.
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md', 'README']
+
+env:
+  SDL_VERSION: 2.30.11
+  GLEW_VERSION: 2.2.0
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: SDL2 framework
+        run: |
+          curl -sSLf -o sdl.dmg "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL2-${SDL_VERSION}.dmg"
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/sdl sdl.dmg
+          mkdir -p Frameworks
+          cp -R /tmp/sdl/SDL2.framework Frameworks/
+          hdiutil detach -quiet /tmp/sdl
+      - name: GLEW (static)
+        run: |
+          curl -sSLf -o glew.tgz "https://github.com/nigels-com/glew/releases/download/glew-${GLEW_VERSION}/glew-${GLEW_VERSION}.tgz"
+          tar xzf glew.tgz
+          make -C glew-${GLEW_VERSION} SYSTEM=darwin glew.lib.static CFLAGS.EXTRA=-mmacosx-version-min=10.13
+          cp glew-${GLEW_VERSION}/lib/libGLEW.a glew/lib/
+      - name: Build
+        run: make PORTABLE=1 OS=Darwin CPU=x86_64 -j3 blastem
+      - name: Package
+        run: |
+          mkdir -p out/Frameworks
+          cp blastem out/
+          cp -R Frameworks/SDL2.framework out/Frameworks/
+          for f in default.cfg systems.cfg rom.db gamecontrollerdb.txt COPYING; do cp "$f" out/; done
+          cp -R shaders images out/
+          otool -L out/blastem
+          tar -czf blastem-macos-x86_64.tar.gz -C out .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blastem-macos-x86_64
+          path: blastem-macos-x86_64.tar.gz
