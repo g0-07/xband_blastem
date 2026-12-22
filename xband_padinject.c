@@ -76,6 +76,13 @@ static uint32_t bp_active_addr;
 static volatile uint32_t bp_watch_addr; /* work-RAM address dumped (32 bytes) at each hit; 0 = none */
 static volatile int bp_compact;         /* 1 = one line per hit (frame traces) */
 static volatile uint32_t bp_watch2_addr; /* second work-RAM address (2 words), 0 = none */
+/* "R ADDR PATH": every execution of ADDR stores the whole work RAM and the 68k
+ * registers in a ring file (RING_SLOTS newest hits), to find the first step and
+ * the first byte in which two linked boxes differ. */
+#define RING_SLOTS 1200
+static char ring_path[512];
+static FILE *ring_file;
+static uint32_t ring_hits;
 
 #ifdef _WIN32
 #  define PAD_SLEEP() Sleep(1)
@@ -185,6 +192,18 @@ static void padinject_serve(int listen_fd)
 						bp_arm_addr = a;
 						inject_ready = 1;
 						send(fd, "armed\n", 6, 0);
+					}
+				} else if (line[0] == 'R' && line[1] == ' ') {
+					unsigned a;
+					char path[512];
+					if (sscanf(line + 2, "%x %511s", &a, path) == 2) {
+						strcpy(ring_path, path);
+						bp_hits = 0;       /* never expires */
+						bp_arm_addr = a;
+						inject_ready = 1;
+						send(fd, "armed\n", 6, 0);
+					} else {
+						send(fd, "err\n", 4, 0);
 					}
 				} else if (line[0] == 'F' && !line[1]) {
 					/* "F" = current lockstep frame number */
@@ -318,6 +337,18 @@ static void padinject_init(void)
  * execution thread at the trapped instruction. */
 static void xband_bp_handler(m68k_context *ctx, uint32_t address)
 {
+	if (ring_path[0]) {
+		genesis_context *g = (genesis_context *)ctx->system;
+		if (!ring_file) ring_file = fopen(ring_path, "w+b");
+		if (ring_file && g && g->work_ram) {
+			fseek(ring_file, (long)(ring_hits % RING_SLOTS) * (0x10000 + 64), SEEK_SET);
+			fwrite(g->work_ram, 1, 0x10000, ring_file);
+			fwrite(ctx->dregs, 4, 8, ring_file);
+			fwrite(ctx->aregs, 4, 8, ring_file);
+			ring_hits++;
+		}
+		return;
+	}
 	/* XBAND_BP_IF_ZERO=HEXADDR: only log (and count) hits while the work-RAM
 	 * long at that address is 0 — e.g. a stack-restore reading a cleared slot */
 	{

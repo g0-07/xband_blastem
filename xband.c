@@ -3961,7 +3961,10 @@ rom_info xband_configure_rom(tern_node *rom_db, void *rom, uint32_t rom_size, vo
 	if (lock_on && lock_on_size) {
 		rom_info lock_on_info = configure_rom(rom_db, lock_on, lock_on_size, NULL, 0, base_map, base_chunks);
 		info.name = alloc_concat("XBAND - ", lock_on_info.name);
-		info.regions = lock_on_info.regions;
+		// The XBAND is a US cartridge: 60 Hz whatever game is plugged in. Both
+		// linked consoles and all GameTalk timing count on it; a European game
+		// (Sensible Soccer) used to switch the console to 50 Hz.
+		info.regions = REGION_U;
 		free_rom_info(&lock_on_info);
 	} else {
 		info.name = strdup("XBAND");
