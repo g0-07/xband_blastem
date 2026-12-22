@@ -36,9 +36,10 @@ https://github.com/user-attachments/assets/c7ce54ad-91ec-48ce-badf-f74c89bfa597
 | NBA Jam | Two revisions exist and they can't play each other. The launcher shows which one you have. |
 | Madden NFL '95 | |
 | NHL '95 | |
+| Sensible Soccer International Edition | European version. Online it starts with the team selection: each player picks one team. The pitch is random, and there is no pause. |
 | Road Rash 3 | Known to be buggy online. Its original game patch reports no results. |
 
-All games except Gipfelsturm: US versions. **Their ROMs are not included and can't be provided.** You need your own.
+Unless noted otherwise: US versions. **Their ROMs are not included and can't be provided.** You need your own.
 
 ## Download and first start
 
